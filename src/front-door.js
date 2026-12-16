@@ -1,0 +1,163 @@
+import { McpClient } from './mcp.js';
+
+function requiredString(value, name) {
+  if (typeof value !== 'string' || value.length === 0) throw new Error(`${name} is required`);
+}
+
+export class FrontDoor {
+  constructor(store, { prepare, deliver } = {}) {
+    this.store = store;
+    this.prepare = prepare ?? inspectWorld;
+    this.deliverApp = deliver ?? contractCheckDelivery;
+    this.jobs = new Map();
+    this.deliveries = new Map();
+  }
+
+  start() {
+    for (const [runId, id] of this.store.pendingOrders()) this.startOrder(id, runId);
+  }
+
+  describe() {
+    return { contract_version: '1', name: 'Verified Delivery Harness', version: '0.1.0' };
+  }
+
+  submitOrder(input, runId = input.run_id ?? '') {
+    requiredString(input.order_id, 'order_id');
+    if (!['new_product', 'change'].includes(input.kind)) throw new Error('Unsupported order kind');
+    if (input.kind === 'change') requiredString(input.product_id, 'product_id');
+    if (input.run_id && runId && input.run_id !== runId) throw new Error('run_id does not match relay item');
+    const created = this.store.createOrder(input, runId);
+    if (created) this.startOrder(input.order_id, runId);
+    return { accepted: true, product_id: this.store.order(input.order_id, runId).input.product_id ?? input.order_id };
+  }
+
+  startOrder(id, runId = '') {
+    const key = JSON.stringify([runId, id]);
+    if (this.jobs.has(key)) return;
+    const job = Promise.resolve().then(() => this.runOrder(id, runId)).finally(() => this.jobs.delete(key));
+    this.jobs.set(key, job);
+  }
+
+  async runOrder(id, runId = '') {
+    const saved = this.store.order(id, runId);
+    const order = saved.input;
+    try {
+      this.store.updateOrder(id, 'discovering', 'analyse', 'Inspecting the world', saved.release, runId);
+      const current = order.kind === 'change' ? this.store.product(order.product_id, runId) : undefined;
+      if (order.kind === 'change' && !current) throw new Error('Change product is not live');
+      const release = await this.prepare(order, current, { version: saved.release });
+      if (!release || typeof release.version !== 'string' || !release.version) {
+        throw new Error('No verified app release is available');
+      }
+      const productId = order.product_id ?? order.order_id;
+      this.store.activate(id, productId, release.version, runId);
+      if (release.report) await release.report();
+      this.store.updateOrder(id, 'live', 'live', 'Release is active', release.version, runId);
+    } catch (error) {
+      this.store.updateOrder(id, 'failed', 'analyse', String(error.message).slice(0, 400), null, runId);
+      console.error(`order ${id} failed: ${error.message}`);
+    }
+  }
+
+  orderStatus({ order_id }, runId = '') {
+    requiredString(order_id, 'order_id');
+    const row = this.store.order(order_id, runId);
+    if (!row) throw new Error('Unknown order_id');
+    return Object.fromEntries(Object.entries({
+      state: row.state, stage: row.stage, note: row.note, release: row.release
+    }).filter(([, value]) => value !== null));
+  }
+
+  async deliver(input, runId = '') {
+    requiredString(input.request_id, 'request_id');
+    requiredString(input.product_id, 'product_id');
+    requiredString(input.kind, 'kind');
+    const key = JSON.stringify([runId, input.request_id]);
+    const previous = this.store.delivery(input.request_id, runId);
+    if (previous) {
+      if (previous.product_id !== input.product_id) throw new Error('request_id belongs to another product');
+      return previous.output;
+    }
+    if (this.deliveries.has(key)) {
+      const current = this.deliveries.get(key);
+      if (current.productId !== input.product_id) throw new Error('request_id belongs to another product');
+      return current.task;
+    }
+    const task = this.executeDelivery(input, runId).finally(() => this.deliveries.delete(key));
+    this.deliveries.set(key, { productId: input.product_id, task });
+    return task;
+  }
+
+  async executeDelivery(input, runId) {
+    const product = this.store.product(input.product_id, runId);
+    let output;
+    if (!product || !this.deliverApp) {
+      output = {
+        request_id: input.request_id, status: 'rejected',
+        ...(product ? { served_by_version: product.version } : {}),
+        summary: 'No verified handler is available for this product.'
+      };
+    } else {
+      output = await this.deliverApp(input, product.version);
+      if (!output || !['handled', 'deferred', 'rejected'].includes(output.status)) {
+        throw new Error('App returned an invalid delivery status');
+      }
+      output = { ...output, request_id: input.request_id, served_by_version: product.version };
+    }
+    this.store.saveDelivery(input, output, runId);
+    return output;
+  }
+
+  async call(name, args, { runId = '' } = {}) {
+    switch (name) {
+      case 'describe': return this.describe();
+      case 'submit_order': return this.submitOrder(args, runId);
+      case 'order_status': return this.orderStatus(args, runId);
+      case 'deliver': return this.deliver(args, runId);
+      default: throw new Error('Unknown factory tool');
+    }
+  }
+}
+
+async function connectWorld(url, token) {
+  const world = new McpClient(url, token);
+  await world.connect();
+  return world;
+}
+
+export async function inspectWorld(order, current, { connect = connectWorld, version: savedVersion = null } = {}) {
+  if (!order.world?.mcp_url || !order.world?.factory_token) {
+    throw new Error('Order has no world MCP URL or factory token');
+  }
+  const world = await connect(order.world.mcp_url, order.world.factory_token);
+  const tools = await world.listTools();
+  console.log(`world tools: ${tools.map(tool => tool.name).join(', ')}`);
+  const view = await world.callTool('view', {});
+  if (!view?.ok || view.data?.scenario?.id !== 'factory-contract-check') {
+    throw new Error('No verified app adapter is implemented for this world');
+  }
+  const version = savedVersion ?? (order.kind === 'change'
+    ? `${Number.parseInt(current.version, 10) + 1}.0.0`
+    : '1.0.0');
+  return {
+    version,
+    report: async () => {
+      const name = order.kind === 'change' ? 'report_change_live' : 'mark_build_complete';
+      const args = order.kind === 'change'
+        ? { order_id: order.order_id, version }
+        : { order_id: order.order_id, release: {
+          product_id: order.product_id ?? order.order_id, version,
+          notes: 'Contract-check stub: records deliveries; does not execute shop actions.'
+        } };
+      const result = await world.callTool(name, args);
+      if (!result?.ok) throw new Error(`${name} was rejected by the world`);
+    }
+  };
+}
+
+async function contractCheckDelivery(input) {
+  if (input.kind !== 'ticket.created' && !input.kind.startsWith('schedule.')) {
+    return { status: 'rejected', summary: 'Unsupported contract-check delivery kind.' };
+  }
+  return { status: 'handled', summary: 'Contract-check stub recorded the delivery; no shop action was performed.' };
+}
