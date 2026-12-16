@@ -152,6 +152,12 @@ export class Store {
     return record;
   }
 
+  updateCasePlan(caseId, runId, plan) {
+    const result = this.db.prepare('UPDATE halden_cases SET plan=? WHERE case_key=? AND outcome IS NULL')
+      .run(JSON.stringify(plan), scoped(runId, caseId));
+    if (result.changes !== 1) throw new Error('Return case is missing or already completed');
+  }
+
   finishCase(caseId, runId, outcome) {
     const result = this.db.prepare('UPDATE halden_cases SET outcome=? WHERE case_key=? AND outcome IS NULL')
       .run(JSON.stringify(outcome), scoped(runId, caseId));

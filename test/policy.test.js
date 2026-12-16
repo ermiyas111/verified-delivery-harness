@@ -63,6 +63,10 @@ test('date boundaries and holiday thresholds', () => {
   assert.equal(evaluate({ virtualNow: '2027-01-01', deliveryDate: '2026-12-01' }).action, 'offer_credit_or_exchange');
   assert.equal(evaluate({ virtualNow: '2027-01-15', deliveryDate: '2026-12-01' }, 'holiday').action, 'refund');
   assert.equal(evaluate({ virtualNow: '2027-01-16', deliveryDate: '2026-12-01' }, 'holiday').action, 'offer_credit_or_exchange');
+  assert.equal(evaluate({ virtualNow: '2027-01-30', deliveryDate: '2026-12-01' }).action, 'offer_credit_or_exchange');
+  assert.equal(evaluate({ virtualNow: '2027-01-31', deliveryDate: '2026-12-01' }).action, 'decline');
+  assert.equal(evaluate({ virtualNow: '2026-12-29', deliveryDate: '2026-11-14' }, 'holiday').action, 'offer_credit_or_exchange');
+  assert.equal(evaluate({ virtualNow: '2026-12-30', deliveryDate: '2026-11-15' }, 'holiday').action, 'refund');
   assert.equal(evaluate({ pricePaid: 15_800 }, 'holiday').approvalRequired, false);
   assert.equal(evaluate({ pricePaid: 15_801 }, 'holiday').approvalRequired, true);
   assert.equal(evaluate({ virtualNow: '2027-12-01', deliveryDate: '2026-12-01', defective: true, replacement: 'declined' }).action, 'refund');
@@ -70,14 +74,14 @@ test('date boundaries and holiday thresholds', () => {
 });
 
 test('caps, deductions and the unresolved holiday bonus conflict', () => {
-  assert.equal(evaluate({ alreadyRefunded: 10_000 }).amount, 7_200);
+  assert.equal(evaluate({ alreadyRefunded: 10_000 }).amount, 8_000);
   assert.equal(evaluate({ missingParts: true }).amount, 14_500);
   assert.equal(evaluate({ pricePaid: 100 }).amount, 0);
   const gift = evaluate({
     pricePaid: 16_000, deliveryDate: '2026-10-20', giftRecipient: true
   }, 'holiday');
-  assert.equal(gift.action, 'requires_clarification');
-  assert.equal(gift.creditOffer, 16_720);
+  assert.equal(gift.action, 'credit');
+  assert.equal(gift.amount, 16_000);
   assert.equal(evaluate({
     defective: true, giftRecipient: true, replacement: 'not_offered'
   }).reason, 'gift_defect_replacement_conflict');

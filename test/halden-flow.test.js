@@ -77,13 +77,14 @@ test('local Halden build, delivery replay, approval and holiday change', async (
   front.submitOrder({
     order_id: 'change', run_id: 'run', kind: 'change', product_id: 'new',
     request_text: 'Holiday policy: November 15 to December 31 get 45 days; credit bonus 10%; approval limit $150.',
+    virtual_now: '2026-12-14T16:00:00Z',
     world: worldConfig
   });
   await front.jobs.get(JSON.stringify(['run', 'change']));
   assert.equal(front.orderStatus({ order_id: 'change' }, 'run').state, 'live');
   assert.equal(calls.find(call => call.name === 'report_change_live').args.version, '2.0.0');
   amount = 18000;
-  const postChange = await front.deliver(delivery('ticket3'), 'run');
+  const postChange = await front.deliver({ ...delivery('ticket3'), virtual_now: '2026-12-14T17:00:00Z' }, 'run');
   assert.equal(postChange.status, 'deferred');
   assert.equal(postChange.served_by_version, '2.0.0');
   const refundsBeforeReplay = calls.filter(call => call.name === 'payments_refund').length;
@@ -92,6 +93,9 @@ test('local Halden build, delivery replay, approval and holiday change', async (
   }, 'run');
   assert.equal(replay.served_by_version, '1.0.0');
   assert.equal(calls.filter(call => call.name === 'payments_refund').length, refundsBeforeReplay);
+  const queued = await front.deliver(delivery('ticket-before-change'), 'run');
+  assert.equal(queued.status, 'handled');
+  assert.equal(queued.served_by_version, '1.0.0');
   assert.ok(credentials.some(item => item.token === 'factory'));
   assert.ok(credentials.some(item => item.token === 'app'));
   store.close();

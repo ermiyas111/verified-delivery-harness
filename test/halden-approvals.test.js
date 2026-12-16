@@ -132,3 +132,29 @@ test('relay forwards webhook bodies and does not acknowledge failure as success'
   await worker.handle({ message_id: 'm', kind: 'webhook', run_id: 'run', body: { type: 'approval.decided' } });
   assert.equal(calls[1].args.error.code, 'handler_error');
 });
+
+test('approved item and shipping refund use separate capped lines and replay safely', async () => {
+  const store = new Store(':memory:');
+  const calls = [];
+  const world = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === 'teamchat_request_approval') return result({ approval_id: 'a1' });
+      if (name === 'teamchat_get_approval') return result({
+        approval: { subject: plan.ticketId, amount: 25695, status: 'approved' }
+      });
+      if (name === 'payments_get_order') return result({ order: { lines: [
+        { line_id: 'line', remaining: 25000 }, { line_id: 'SHIP', remaining: 695 }
+      ] } });
+      return result({});
+    }
+  };
+  const app = new HaldenApprovals(store, async () => world);
+  await app.request('run', { ...plan, amount: 25695, shippingAmount: 695 }, world);
+  const event = { type: 'approval.decided', data: { approval_id: 'a1', decision: 'approved' } };
+  await app.handle('run', event);
+  await app.handle('run', event);
+  assert.deepEqual(calls.filter(c => c.name === 'payments_refund').map(c => [c.args.line_id, c.args.amount]),
+    [['line', 25000], ['SHIP', 695]]);
+  store.close();
+});

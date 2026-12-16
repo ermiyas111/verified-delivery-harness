@@ -88,7 +88,7 @@ export function evaluateReturn(facts, policy = 'v1') {
     clauses.push('R7');
   }
   const remaining = price - refunded;
-  const base = Math.max(0, Math.min(allocated, remaining) - (storeError ? 0 : 800));
+  const base = Math.min(Math.max(0, allocated - (storeError ? 0 : 800)), remaining);
   if (gift) clauses.push('R8');
   if (gift && defective) {
     return { action: 'requires_clarification', reason: 'gift_defect_replacement_conflict', clauses };
@@ -106,16 +106,17 @@ export function evaluateReturn(facts, policy = 'v1') {
     return { action: 'offer_credit_or_exchange', creditOffer: amount, exchange: true, clauses };
   }
   if (amount > remaining) {
-    return { action: 'requires_clarification', reason: 'holiday_credit_exceeds_cap', creditOffer: amount, clauses };
+    if (!gift) throw new RangeError('Calculated refund exceeds remaining amount');
   }
   const kind = gift ? 'credit' : 'refund';
+  const payable = Math.min(amount, remaining);
   const shippingRefund = storeError && kind === 'refund' ? shipping : 0;
-  const total = amount + shippingRefund;
+  const total = payable + shippingRefund;
   if (!Number.isSafeInteger(total)) throw new RangeError('Calculated amount is too large');
   const approvalRequired = total > (policy === 'holiday' ? 15_000 : 25_000);
   if (approvalRequired) clauses.push('R10');
   return {
-    action: kind, amount, shippingRefund, total, freeLabel: storeError,
+    action: kind, amount: payable, shippingRefund, total, freeLabel: storeError,
     approvalRequired, clauses
   };
 }

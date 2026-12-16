@@ -44,17 +44,28 @@ export class HaldenCases {
         throw new Error('Could not verify the returned line balance');
       }
       const facts = { ...input.facts, pricePaid: line.paid, alreadyRefunded: line.paid - line.remaining };
-      const decision = evaluateReturn(facts, input.policy);
+      let decision = evaluateReturn(facts, input.policy);
+      if (decision.action === 'offer_credit_or_exchange' && input.choice === 'credit') {
+        const amount = Math.min(decision.creditOffer, line.remaining);
+        const approvalRequired = amount > (input.policy === 'holiday' ? 15000 : 25000);
+        decision = {
+          action: 'credit', amount, shippingRefund: 0, total: amount, freeLabel: false,
+          approvalRequired, clauses: approvalRequired ? [...decision.clauses, 'R10'] : decision.clauses
+        };
+      } else if (decision.action === 'offer_credit_or_exchange' && input.choice === 'exchange' &&
+          typeof input.exchangeSku === 'string' && /^[a-z0-9._-]{1,200}$/i.test(input.exchangeSku)) {
+        decision = { action: 'exchange', sku: input.exchangeSku, clauses: decision.clauses };
+      }
       const plan = {
         ticketId: input.ticketId, productId: input.productId, orderId: input.orderId,
         lineId: input.lineId, customer: input.customer, version: input.version,
-        shippingFee: facts.shippingFee, decision
+        shippingFee: facts.shippingFee, facts, policy: input.policy, decision
       };
       record = this.store.createCase(input.ticketId, runId, plan);
     }
     const plan = record.plan;
-    const decision = plan.decision;
-    const clauses = decision.clauses.join(', ');
+    let decision = plan.decision;
+    let clauses = decision.clauses.join(', ');
     const sendReply = async text => worldCall(world, 'helpdesk_reply', {
       ticket_id: plan.ticketId, text: `${text} (${clauses})\nHalden Trail Support`,
       idempotency_key: key(runId, plan.ticketId, 'case-reply')
@@ -63,8 +74,7 @@ export class HaldenCases {
       ticket_id: plan.ticketId, status, idempotency_key: key(runId, plan.ticketId, 'case-status')
     });
     let outcome;
-    if (['refund', 'credit'].includes(decision.action) && decision.amount > 0 &&
-        decision.shippingRefund === 0) {
+    const issueMoney = async () => {
       await worldCall(world, 'payments_label', {
         order_id: plan.orderId, line_id: plan.lineId, free: decision.freeLabel,
         idempotency_key: key(runId, plan.ticketId, 'label')
@@ -73,24 +83,42 @@ export class HaldenCases {
         await this.approvals.request(runId, {
           caseId: plan.ticketId, productId: plan.productId, ticketId: plan.ticketId,
           orderId: plan.orderId, lineId: plan.lineId, customer: plan.customer,
-          version: plan.version, action: decision.action, amount: decision.amount, clauses: decision.clauses
+          version: plan.version, action: decision.action, amount: decision.total,
+          shippingAmount: decision.shippingRefund, clauses: decision.clauses
         }, world);
         await worldCall(world, 'helpdesk_note', {
           ticket_id: plan.ticketId, text: `Waiting for ${decision.action} approval (${clauses}).`,
           idempotency_key: key(runId, plan.ticketId, 'approval-note')
         });
-        outcome = { status: 'deferred', summary: 'Waiting for approval.' };
+        return { status: 'deferred', summary: 'Waiting for approval.' };
       } else {
-        const args = {
-          order_id: plan.orderId, line_id: plan.lineId, amount: decision.amount,
-          reason: `Halden Trail ${clauses}`, idempotency_key: key(runId, plan.ticketId, decision.action)
-        };
-        if (decision.action === 'credit') args.customer = plan.customer;
-        await worldCall(world, `payments_${decision.action}`, args);
-        await sendReply(`Your ${decision.action} has been issued.`);
+        if (decision.amount > 0) {
+          const args = {
+            order_id: plan.orderId, line_id: plan.lineId, amount: decision.amount,
+            reason: `Halden Trail ${clauses}`, idempotency_key: key(runId, plan.ticketId, decision.action)
+          };
+          if (decision.action === 'credit') args.customer = plan.customer;
+          await worldCall(world, `payments_${decision.action}`, args);
+        }
+        if (decision.shippingRefund > 0) {
+          await worldCall(world, 'payments_refund', {
+            order_id: plan.orderId, line_id: 'SHIP', amount: decision.shippingRefund,
+            reason: `Halden Trail ${clauses}`, idempotency_key: key(runId, plan.ticketId, 'shipping-refund')
+          });
+        }
+        await sendReply(plan.replacementArranged
+          ? 'Your replacement has been arranged and your shipping refunded.'
+          : `Your ${decision.action} has been issued.`);
         await setStatus('solved');
-        outcome = { status: 'handled', summary: `${decision.action} issued.` };
+        return { status: 'handled', summary: `${decision.action} issued.` };
       }
+    };
+    if (['refund', 'credit'].includes(decision.action) && decision.total > 0) {
+      outcome = await issueMoney();
+    } else if (['refund', 'credit'].includes(decision.action) && decision.total === 0) {
+      await sendReply('There is no remaining refundable balance.');
+      await setStatus('solved');
+      outcome = { status: 'handled', summary: 'No remaining refundable balance.' };
     } else if (decision.action === 'decline') {
       await sendReply('This return is not eligible.');
       await setStatus('solved');
@@ -99,11 +127,41 @@ export class HaldenCases {
       await sendReply(`We can offer $${(decision.creditOffer / 100).toFixed(2)} in store credit or an exchange. Which would you prefer?`);
       await setStatus('waiting_on_customer');
       outcome = { status: 'handled', summary: 'Offered credit or exchange.' };
+    } else if (decision.action === 'exchange') {
+      await worldCall(world, 'payments_label', {
+        order_id: plan.orderId, line_id: plan.lineId, free: false,
+        idempotency_key: key(runId, plan.ticketId, 'label')
+      });
+      let outOfStock = false;
+      try {
+        await worldCall(world, 'payments_exchange', {
+          order_id: plan.orderId, line_id: plan.lineId, sku: decision.sku,
+          idempotency_key: key(runId, plan.ticketId, 'exchange')
+        });
+      } catch (error) {
+        if (error.code !== 'out_of_stock' && error.message !== 'payments_exchange failed: out_of_stock') throw error;
+        outOfStock = true;
+      }
+      if (outOfStock) {
+        plan.decision = { action: 'exchange_unavailable', clauses: decision.clauses };
+        this.store.updateCasePlan(plan.ticketId, runId, plan);
+        await sendReply('The requested exchange is out of stock. Please choose another item or store credit.');
+        await setStatus('waiting_on_customer');
+        outcome = { status: 'handled', summary: 'Exchange unavailable; asked for another choice.' };
+      } else {
+        await sendReply('Your exchange has been arranged.');
+        await setStatus('solved');
+        outcome = { status: 'handled', summary: 'Exchange arranged.' };
+      }
+    } else if (decision.action === 'exchange_unavailable') {
+      await sendReply('The requested exchange is out of stock. Please choose another item or store credit.');
+      await setStatus('waiting_on_customer');
+      outcome = { status: 'handled', summary: 'Exchange unavailable; asked for another choice.' };
     } else if (decision.action === 'offer_replacement') {
       await sendReply('We can offer a replacement. Would you like one?');
       await setStatus('waiting_on_customer');
       outcome = { status: 'handled', summary: 'Offered replacement.' };
-    } else if (decision.action === 'replace' && plan.shippingFee === 0) {
+    } else if (decision.action === 'replace') {
       await worldCall(world, 'payments_label', {
         order_id: plan.orderId, line_id: plan.lineId, free: true,
         idempotency_key: key(runId, plan.ticketId, 'label')
@@ -121,12 +179,36 @@ export class HaldenCases {
         outOfStock = true;
       }
       if (outOfStock) {
-        await setStatus('with_person');
-        outcome = { status: 'handled', summary: 'Replacement unavailable; sent to a person.' };
+        decision = evaluateReturn({ ...plan.facts, replacement: 'out_of_stock' }, plan.policy);
+        plan.decision = decision;
+        this.store.updateCasePlan(plan.ticketId, runId, plan);
+        clauses = decision.clauses.join(', ');
+        if (['refund', 'credit'].includes(decision.action) && decision.total > 0) {
+          outcome = await issueMoney();
+        } else {
+          await setStatus('with_person');
+          outcome = { status: 'handled', summary: 'Replacement unavailable; sent to a person.' };
+        }
       } else {
-        await sendReply('Your replacement has been arranged.');
-        await setStatus('solved');
-        outcome = { status: 'handled', summary: 'Replacement arranged.' };
+        if (plan.shippingFee > 0) {
+          const shippingDecision = {
+            ...decision, action: 'refund', amount: 0, shippingRefund: plan.shippingFee,
+            total: plan.shippingFee, approvalRequired: plan.shippingFee > (plan.policy === 'holiday' ? 15000 : 25000)
+          };
+          if (shippingDecision.approvalRequired && !shippingDecision.clauses.includes('R10')) {
+            shippingDecision.clauses = [...shippingDecision.clauses, 'R10'];
+          }
+          plan.replacementArranged = true;
+          plan.decision = shippingDecision;
+          this.store.updateCasePlan(plan.ticketId, runId, plan);
+          decision = shippingDecision;
+          clauses = decision.clauses.join(', ');
+          outcome = await issueMoney();
+        } else {
+          await sendReply('Your replacement has been arranged.');
+          await setStatus('solved');
+          outcome = { status: 'handled', summary: 'Replacement arranged.' };
+        }
       }
     } else {
       await setStatus('with_person');

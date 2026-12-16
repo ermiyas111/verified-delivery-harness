@@ -65,7 +65,9 @@ export class FrontDoor {
       this.store.updateOrder(id, 'discovering', 'analyse', 'Inspecting the world', saved.release, runId);
       const current = order.kind === 'change' ? this.store.product(order.product_id, runId) : undefined;
       if (order.kind === 'change' && !current) throw new Error('Change product is not live');
-      const release = await this.prepare(order, current, { version: saved.release, runId });
+      const previousOrder = current && JSON.parse(current.order_id);
+      const previousMold = previousOrder && this.store.discovery(previousOrder[1], previousOrder[0]);
+      const release = await this.prepare(order, current, { version: saved.release, runId, previousMold });
       if (!release || typeof release.version !== 'string' || !release.version) {
         throw new Error('No verified app release is available');
       }
@@ -126,8 +128,22 @@ export class FrontDoor {
         output = await this.deliverApp(input, product.version);
       } else if (mold?.scenario?.id === 'halden-trail') {
         if (!order?.world?.mcp_url || !order.world.app_token) throw new Error('Missing app credentials');
+        let version = product.version;
+        if (order.kind === 'change' && order.virtual_now && input.virtual_now) {
+          const changeTime = Date.parse(order.virtual_now);
+          const deliveryTime = Date.parse(input.virtual_now);
+          if (!Number.isFinite(changeTime) || !Number.isFinite(deliveryTime)) {
+            throw new Error('Invalid virtual time for change routing');
+          }
+          if (deliveryTime <= changeTime) {
+            const previousMajor = Number.parseInt(product.version, 10) - 1;
+            if (previousMajor < 1) throw new Error('Missing previous release for change routing');
+            version = `${previousMajor}.0.0`;
+          }
+        }
         const world = await this.connect(order.world.mcp_url, order.world.app_token);
-        output = await deliverHalden(input, product.version, runId, world, this.haldenCases);
+        output = await deliverHalden(input, version, runId, world, this.haldenCases);
+        output = { ...output, served_by_version: output.served_by_version ?? version };
       } else {
         output = await contractCheckDelivery(input);
       }
@@ -162,7 +178,7 @@ async function connectWorld(url, token) {
 }
 
 export async function inspectWorld(order, current, {
-  connect = connectWorld, version: savedVersion = null, persistDiscovery
+  connect = connectWorld, version: savedVersion = null, persistDiscovery, previousMold
 } = {}) {
   if (!order.world?.mcp_url || !order.world?.factory_token) {
     throw new Error('Order has no world MCP URL or factory token');
@@ -173,7 +189,7 @@ export async function inspectWorld(order, current, {
   const view = await world.callTool('view', {});
   if (view?.ok && view.data?.scenario?.id === 'halden-trail') {
     if (!persistDiscovery) throw new Error('Halden discovery requires durable storage');
-    await discoverHalden(world, view, tools, persistDiscovery);
+    await discoverHalden(world, view, tools, persistDiscovery, { previousMold });
   }
   const scenario = view?.data?.scenario?.id;
   if (!view?.ok || !['factory-contract-check', 'halden-trail'].includes(scenario)) {

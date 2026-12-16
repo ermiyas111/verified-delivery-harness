@@ -86,10 +86,10 @@ test('Halden discovery records persona answers and reads practice policy', async
   const result = await discoverHalden(world, view, names.map(name => ({ name })), mold => {
     saved = structuredClone(mold);
   });
-  assert.equal(result.answers.length, 6);
-  assert.equal(saved.answers.length, 6);
-  assert.match(saved.answers[4].question, /gift recipient/);
-  assert.match(saved.answers[5].question, /bonus/);
+  assert.ok(result.answers.length >= 17);
+  assert.equal(saved.answers.length, result.answers.length);
+  assert.ok(saved.answers.some(answer => /gift recipient/i.test(answer.question)));
+  assert.ok(saved.answers.some(answer => /holiday.*bonus/i.test(answer.question)));
   assert.equal(saved.practicePolicy.text, 'Returns policy');
   assert.equal(saved.defaults[0].source, 'default');
   assert.ok(calls.filter(call => call.name === 'ask_person').every(call => call.args.question.length <= 500));

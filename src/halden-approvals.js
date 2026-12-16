@@ -34,6 +34,11 @@ function validatePlan(plan) {
   }
   if (!['refund', 'credit'].includes(plan.action)) throw new TypeError('Invalid approval action');
   if (!Number.isSafeInteger(plan.amount) || plan.amount <= 0) throw new TypeError('Invalid approval amount');
+  if (plan.shippingAmount !== undefined &&
+      (!Number.isSafeInteger(plan.shippingAmount) || plan.shippingAmount < 0 ||
+       plan.shippingAmount > plan.amount || (plan.action !== 'refund' && plan.shippingAmount !== 0))) {
+    throw new TypeError('Invalid approved shipping amount');
+  }
   if (!Array.isArray(plan.clauses) || !plan.clauses.every(c => /^R(?:[1-9]|1[0-2])$/.test(c))) {
     throw new TypeError('Invalid policy clauses');
   }
@@ -86,22 +91,35 @@ export class HaldenApprovals {
       throw new Error('Approval decision does not match the stored case');
     }
     if (actual.status === 'approved') {
+      const shippingAmount = plan.shippingAmount ?? 0;
+      const itemAmount = plan.amount - shippingAmount;
       if (!saved.verified) {
         const response = await worldCall(world, 'payments_get_order', { order_id: plan.orderId });
         const order = response?.order ?? response;
         const line = order?.lines?.find(item => item.line_id === plan.lineId);
-        if (!line || !Number.isSafeInteger(line.remaining) || line.remaining < plan.amount) {
+        const shipping = shippingAmount > 0 && order?.lines?.find(item => item.line_id === 'SHIP');
+        if ((itemAmount > 0 && (!line || !Number.isSafeInteger(line.remaining) || line.remaining < itemAmount)) ||
+            (shippingAmount > 0 && (!shipping || !Number.isSafeInteger(shipping.remaining) || shipping.remaining < shippingAmount))) {
           throw new Error('Approved amount exceeds verified remaining line balance');
         }
         this.store.verifyApproval(data.approval_id, runId);
       }
-      const args = {
-        order_id: plan.orderId, line_id: plan.lineId, amount: plan.amount,
-        reason: `Halden Trail ${plan.clauses.join(', ')}`,
-        idempotency_key: key(runId, plan.caseId, plan.action)
-      };
-      if (plan.action === 'credit') args.customer = plan.customer;
-      await worldCall(world, `payments_${plan.action}`, args);
+      if (itemAmount > 0) {
+        const args = {
+          order_id: plan.orderId, line_id: plan.lineId, amount: itemAmount,
+          reason: `Halden Trail ${plan.clauses.join(', ')}`,
+          idempotency_key: key(runId, plan.caseId, plan.action)
+        };
+        if (plan.action === 'credit') args.customer = plan.customer;
+        await worldCall(world, `payments_${plan.action}`, args);
+      }
+      if (shippingAmount > 0) {
+        await worldCall(world, 'payments_refund', {
+          order_id: plan.orderId, line_id: 'SHIP', amount: shippingAmount,
+          reason: `Halden Trail ${plan.clauses.join(', ')}`,
+          idempotency_key: key(runId, plan.caseId, 'shipping-refund')
+        });
+      }
     }
     await worldCall(world, 'helpdesk_reply', {
       ticket_id: plan.ticketId,

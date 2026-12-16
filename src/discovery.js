@@ -33,15 +33,36 @@ export async function discover({ mcpUrl, factoryToken, client } = {}) {
 }
 
 const HALDEN_QUESTIONS = [
-  ['rosa', 'Which situations must be handed to a person without a refund decision?'],
-  ['tomas', 'What are the approval thresholds and channels, refund caps, and shipping fees?'],
-  ['ivy', 'What are the return, defect, gift, final-sale, incomplete-item and kit rules?'],
-  ['sam', 'Which service errors should be retried, and how should idempotency and approval webhooks work?'],
-  ['ivy', 'For a defective item requested by a gift recipient, does replacement-first override the gift recipient credit-only rule? Who receives the original shipping refund?'],
-  ['tomas', 'Does the holiday 10% late-return credit bonus override the cap on credit above the amount paid, including for a gift recipient?']
+  ['rosa', 'How do you measure success for the returns desk?'],
+  ['rosa', 'Which injury or safety incidents must go to a person?'],
+  ['rosa', 'How do legal threats and open payment disputes affect a return?'],
+  ['rosa', 'How many returns by one customer in 90 days require a person?'],
+  ['ivy', 'What is the return window for unused items, and is delivery day day zero?'],
+  ['ivy', 'What are the options for unused late returns from day 31 to day 60?'],
+  ['ivy', 'How should returns after day 60 be handled?'],
+  ['ivy', 'How are defective items handled within one year, including replacement being declined or out of stock?'],
+  ['ivy', 'What is the final-sale rule and its exception?'],
+  ['ivy', 'What deduction applies when parts sold with the item are missing?'],
+  ['ivy', 'What refund or credit options apply to a gift recipient?'],
+  ['ivy', 'How should a returned kit part be allocated from the kit price?'],
+  ['ivy', 'What identification must match before acting on a return?'],
+  ['ivy', 'How should customer replies cite policy and be signed?'],
+  ['ivy', 'For a defective gift recipient, does replacement-first override credit-only?'],
+  ['tomas', 'Who receives the original shipping refund for a gift recipient?'],
+  ['tomas', 'When is a return label free and when is the $8 fee deducted?'],
+  ['tomas', 'When is the original shipping fee refunded?'],
+  ['tomas', 'How do prior refunds and credits cap the amount for a returned line?'],
+  ['tomas', 'What single refund or credit amount needs approval, and does exactly $250 need approval?'],
+  ['tomas', 'Which channel receives approval requests and what happens after a rejection?'],
+  ['tomas', 'Does the holiday late-return credit bonus override the cap on the amount paid?'],
+  ['ivy', 'How does the holiday change affect the return window for November 15 to December 31 deliveries?'],
+  ['tomas', 'How does the holiday change affect the late-return credit bonus and approval limit?'],
+  ['sam', 'Which service errors should the helpdesk retry, and how?'],
+  ['sam', 'Which calls require idempotency keys and how are duplicate approval webhooks handled?'],
+  ['sam', 'How should the change order be deployed and reported live?']
 ];
 
-export async function discoverHalden(world, view, tools, persist) {
+export async function discoverHalden(world, view, tools, persist, { previousMold } = {}) {
   const needed = ['ask_person', 'policy_list', 'policy_read', 'mark_build_complete',
     'report_change_live', 'helpdesk_get_ticket', 'helpdesk_customer_returns', 'helpdesk_reply',
     'helpdesk_note', 'helpdesk_set_status', 'payments_find_orders', 'payments_get_order',
@@ -57,14 +78,15 @@ export async function discoverHalden(world, view, tools, persist) {
     virtualTime: view.data.run?.clock,
     personas: view.data.personas,
     tools,
-    answers: [],
+    answers: previousMold?.answers ? [...previousMold.answers] : [],
     defaults: [{
       rule: 'Gift/defect/shipping and holiday bonus/cap precedence remain unresolved until explicitly confirmed.',
       source: 'default'
     }]
   };
   persist(mold);
-  for (const [persona_id, question] of HALDEN_QUESTIONS) {
+  const questions = previousMold ? HALDEN_QUESTIONS.slice(-5) : HALDEN_QUESTIONS;
+  for (const [persona_id, question] of questions) {
     const result = await world.callTool('ask_person', { persona_id, question });
     if (!result?.ok || typeof result.data?.reply !== 'string') {
       throw new Error(`Halden discovery failed for ${persona_id}`);
