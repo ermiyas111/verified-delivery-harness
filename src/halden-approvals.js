@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 
-function key(runId, caseId, action) {
+export function key(runId, caseId, action) {
   const hash = createHash('sha256').update(JSON.stringify([runId, caseId, action])).digest('hex');
   return `halden:${hash}`;
 }
 
-async function worldCall(world, name, args) {
+export async function worldCall(world, name, args) {
   for (let attempt = 0; ; attempt++) {
     let result;
     let code;

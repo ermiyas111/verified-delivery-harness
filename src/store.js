@@ -29,6 +29,9 @@ export class Store {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS halden_approval_ids
         ON halden_approvals(run_id, approval_id) WHERE approval_id IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS halden_cases (
+        case_key TEXT PRIMARY KEY, plan TEXT NOT NULL, outcome TEXT
+      );
     `);
   }
 
@@ -131,6 +134,28 @@ export class Store {
       WHERE run_id=? AND approval_id=? AND outcome IS NULL`)
       .run(JSON.stringify(outcome), runId, approvalId);
     if (result.changes !== 1) throw new Error('Approval case is missing or already completed');
+  }
+
+  caseRecord(caseId, runId) {
+    const row = this.db.prepare('SELECT * FROM halden_cases WHERE case_key=?')
+      .get(scoped(runId, caseId));
+    return row && { plan: JSON.parse(row.plan), outcome: row.outcome && JSON.parse(row.outcome) };
+  }
+
+  createCase(caseId, runId, plan) {
+    this.db.prepare('INSERT OR IGNORE INTO halden_cases (case_key,plan) VALUES (?,?)')
+      .run(scoped(runId, caseId), JSON.stringify(plan));
+    const record = this.caseRecord(caseId, runId);
+    if (JSON.stringify(record.plan) !== JSON.stringify(plan)) {
+      throw new Error('Return case already exists with different details');
+    }
+    return record;
+  }
+
+  finishCase(caseId, runId, outcome) {
+    const result = this.db.prepare('UPDATE halden_cases SET outcome=? WHERE case_key=? AND outcome IS NULL')
+      .run(JSON.stringify(outcome), scoped(runId, caseId));
+    if (result.changes !== 1) throw new Error('Return case is missing or already completed');
   }
 
   close() {

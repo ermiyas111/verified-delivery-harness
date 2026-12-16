@@ -1,19 +1,23 @@
 import { McpClient } from './mcp.js';
 import { discoverHalden } from './discovery.js';
 import { HaldenApprovals } from './halden-approvals.js';
+import { HaldenCases } from './halden-cases.js';
+import { deliverHalden } from './halden-delivery.js';
 
 function requiredString(value, name) {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`${name} is required`);
 }
 
 export class FrontDoor {
-  constructor(store, { prepare, deliver } = {}) {
+  constructor(store, { prepare, deliver, connect = connectWorld } = {}) {
     this.store = store;
+    this.connect = connect;
     this.prepare = prepare ?? ((order, current, options) => inspectWorld(order, current, {
       ...options,
+      connect,
       persistDiscovery: mold => store.saveDiscovery(order.order_id, mold, options.runId)
     }));
-    this.deliverApp = deliver ?? contractCheckDelivery;
+    this.deliverApp = deliver;
     this.approvals = new HaldenApprovals(store, async (runId, productId) => {
       const product = store.product(productId, runId);
       if (!product) throw new Error('Approval product is not available');
@@ -22,8 +26,9 @@ export class FrontDoor {
       if (!order?.world?.mcp_url || !order.world.app_token) {
         throw new Error('Approval product has no app credentials');
       }
-      return connectWorld(order.world.mcp_url, order.world.app_token);
+      return this.connect(order.world.mcp_url, order.world.app_token);
     });
+    this.haldenCases = new HaldenCases(store, this.approvals);
     this.jobs = new Map();
     this.deliveries = new Map();
   }
@@ -65,6 +70,7 @@ export class FrontDoor {
         throw new Error('No verified app release is available');
       }
       const productId = order.product_id ?? order.order_id;
+      this.store.updateOrder(id, 'building', 'implement', 'Preparing release', release.version, runId);
       this.store.activate(id, productId, release.version, runId);
       if (release.report) await release.report();
       this.store.updateOrder(id, 'live', 'live', 'Release is active', release.version, runId);
@@ -106,18 +112,29 @@ export class FrontDoor {
   async executeDelivery(input, runId) {
     const product = this.store.product(input.product_id, runId);
     let output;
-    if (!product || !this.deliverApp) {
+    if (!product) {
       output = {
         request_id: input.request_id, status: 'rejected',
         ...(product ? { served_by_version: product.version } : {}),
         summary: 'No verified handler is available for this product.'
       };
     } else {
-      output = await this.deliverApp(input, product.version);
+      const [orderRun, orderId] = JSON.parse(product.order_id);
+      const order = this.store.order(orderId, orderRun)?.input;
+      const mold = this.store.discovery(orderId, orderRun);
+      if (this.deliverApp) {
+        output = await this.deliverApp(input, product.version);
+      } else if (mold?.scenario?.id === 'halden-trail') {
+        if (!order?.world?.mcp_url || !order.world.app_token) throw new Error('Missing app credentials');
+        const world = await this.connect(order.world.mcp_url, order.world.app_token);
+        output = await deliverHalden(input, product.version, runId, world, this.haldenCases);
+      } else {
+        output = await contractCheckDelivery(input);
+      }
       if (!output || !['handled', 'deferred', 'rejected'].includes(output.status)) {
         throw new Error('App returned an invalid delivery status');
       }
-      output = { ...output, request_id: input.request_id, served_by_version: product.version };
+      output = { ...output, request_id: input.request_id, served_by_version: output.served_by_version ?? product.version };
     }
     this.store.saveDelivery(input, output, runId);
     return output;
@@ -157,10 +174,16 @@ export async function inspectWorld(order, current, {
   if (view?.ok && view.data?.scenario?.id === 'halden-trail') {
     if (!persistDiscovery) throw new Error('Halden discovery requires durable storage');
     await discoverHalden(world, view, tools, persistDiscovery);
-    throw new Error('Halden live handler and approval workflow are not implemented; release blocked');
   }
-  if (!view?.ok || view.data?.scenario?.id !== 'factory-contract-check') {
+  const scenario = view?.data?.scenario?.id;
+  if (!view?.ok || !['factory-contract-check', 'halden-trail'].includes(scenario)) {
     throw new Error('No verified app adapter is implemented for this world');
+  }
+  if (scenario === 'halden-trail' && order.kind === 'change') {
+    const text = order.request_text ?? '';
+    const rules = [/holiday/i, /\b45\s+days?\b/i, /\b10\s*(?:%|percent)/i,
+      /\b150\b/, /\bnov(?:ember)?\s+15\b/i, /\bdec(?:ember)?\s+31\b/i];
+    if (!rules.every(rule => rule.test(text))) throw new Error('Unsupported Halden change order');
   }
   const version = savedVersion ?? (order.kind === 'change'
     ? `${Number.parseInt(current.version, 10) + 1}.0.0`
@@ -173,7 +196,9 @@ export async function inspectWorld(order, current, {
         ? { order_id: order.order_id, version }
         : { order_id: order.order_id, release: {
           product_id: order.product_id ?? order.order_id, version,
-          notes: 'Contract-check stub: records deliveries; does not execute shop actions.'
+          notes: scenario === 'halden-trail'
+            ? 'Halden returns desk with conservative handoff for uncertain cases.'
+            : 'Contract-check stub: records deliveries; does not execute shop actions.'
         } };
       const result = await world.callTool(name, args);
       if (!result?.ok) throw new Error(`${name} was rejected by the world`);

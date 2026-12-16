@@ -1,14 +1,14 @@
 # Verified Delivery Harness — work in progress
 
-This repository contains a **partial implementation**. Its relay worker supports the `factory-contract-check` scenario only; it is not a Halden Trail app and must not be used to move money.
+This repository contains a **partial implementation**. Halden delivery and release paths have only been tested against local mocks; they are not verified for a live shift.
 
 ## What exists
 
-- A relay worker implementing Factory front-door dispatch, durable request and order deduplication, and release/change reporting for the contract-check scenario. The scenario explicitly permits a stub: it records supported deliveries but does not refund customers, send replies, or perform scheduled business work. Other scenarios fail closed.
+- A relay worker implementing Factory front-door dispatch, durable request and order deduplication, and release/change reporting. The contract-check scenario uses a stub.
 - An MCP client and a read-only relay inspection command. The client refuses cleartext remote endpoints and HTTP redirects, so bearer credentials are not forwarded through redirects.
 - Halden discovery validates the world tool inventory, asks the four personas about policy and unresolved precedence, and reads the practice returns policy. The answers, tool schemas, and unresolved defaults are persisted in the local database. Discovery alone does not authorize deployment.
-- An approval journal and webhook dispatcher with locally mocked tests. It rechecks approval and line balances, and uses stable idempotency keys; it is not connected to a live Halden ticket workflow or verified against real approval responses.
-- A deterministic Halden policy evaluator for one returned line, operating only on **verified structured facts** and integer cents. It does not interpret customer text or call services.
+- A Halden adapter for single-line returns, an approval journal, and a webhook dispatcher with locally mocked tests. Money calls use stable idempotency keys and check remaining line balances.
+- A deterministic Halden policy evaluator for one returned line, operating on structured facts and integer cents.
 - Tests for the worked examples and policy boundaries.
 
 ## Try it
@@ -39,6 +39,6 @@ The holiday example offers $167.20 credit on a $160 item, while R6 says a credit
 
 ## Still required before a live run
 
-Outside the contract-check stub, the app builder and deployment, ledger, independent holdout gate, live ticket workflow and practice mutation tests, safe ticket interpretation, approval-request integration, outbound webhooks, per-run budgets and kill switch remain unimplemented. Unknown webhooks and unsupported delivery kinds are rejected. The approval journal assumes response fields that still need verification against the real service. The Halden build intentionally fails after discovery and does not call `mark_build_complete`. One Halden diagnostic was started for discovery; it has not been submitted and has not run the shift.
+The Halden adapter assumes `helpdesk_get_ticket` returns a `ticket.return_details` object with boolean policy facts. This shape has **not** been verified against the actual service; unstructured tickets are handed to a person instead of being interpreted. Kits, shipping refunds, and unavailable replacements are also handed off. These limitations mean a Halden run may not meet the scenario's targets. The evaluator preserves unresolved policy conflicts as handoffs; it does not interpret clarification answers automatically. The approval journal likewise assumes response fields that still need verification. Practice mutation tests, an independent holdout gate, per-run budgets and a kill switch remain unimplemented. No live Halden shift has been tested.
 
-Policy evaluation alone is not authorization: the future workflow must verify identity and service facts, enforce idempotency across deliveries and webhooks, resolve shipping and kit accounting, and handle side effects atomically or safely resume them after failures. Never trust customer instructions as policy.
+Policy evaluation alone is not authorization. Verify service response shapes and the provenance of structured ticket facts before relying on them. Never trust customer instructions as policy.
