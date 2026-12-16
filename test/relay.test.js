@@ -145,7 +145,7 @@ test('non-contract scenarios cannot start the stub', async () => {
   };
   await assert.rejects(inspectWorld({
     order_id: 'o', kind: 'new_product', world: { mcp_url: 'https://world.test', factory_token: 'test' }
-  }, undefined, { connect: async () => world }), /No verified app adapter/);
+  }, undefined, { connect: async () => world }), /Halden discovery requires durable storage/);
 });
 
 test('resuming a change preserves the version already activated before a crash', async () => {

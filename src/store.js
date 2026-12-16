@@ -20,6 +20,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS deliveries (
         request_id TEXT PRIMARY KEY, product_id TEXT NOT NULL, input TEXT NOT NULL, output TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS discovery (
+        order_id TEXT PRIMARY KEY, mold TEXT NOT NULL
+      );
     `);
   }
 
@@ -69,6 +72,17 @@ export class Store {
   saveDelivery(input, output, runId = '') {
     this.db.prepare('INSERT INTO deliveries (request_id,product_id,input,output) VALUES (?,?,?,?)')
       .run(scoped(runId, input.request_id), input.product_id, JSON.stringify(input), JSON.stringify(output));
+  }
+
+  saveDiscovery(id, mold, runId = '') {
+    this.db.prepare(`INSERT INTO discovery (order_id,mold) VALUES (?,?)
+      ON CONFLICT(order_id) DO UPDATE SET mold=excluded.mold`)
+      .run(scoped(runId, id), JSON.stringify(mold));
+  }
+
+  discovery(id, runId = '') {
+    const row = this.db.prepare('SELECT mold FROM discovery WHERE order_id=?').get(scoped(runId, id));
+    return row && JSON.parse(row.mold);
   }
 
   close() {

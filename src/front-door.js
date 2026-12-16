@@ -1,4 +1,5 @@
 import { McpClient } from './mcp.js';
+import { discoverHalden } from './discovery.js';
 
 function requiredString(value, name) {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`${name} is required`);
@@ -7,7 +8,10 @@ function requiredString(value, name) {
 export class FrontDoor {
   constructor(store, { prepare, deliver } = {}) {
     this.store = store;
-    this.prepare = prepare ?? inspectWorld;
+    this.prepare = prepare ?? ((order, current, options) => inspectWorld(order, current, {
+      ...options,
+      persistDiscovery: mold => store.saveDiscovery(order.order_id, mold, options.runId)
+    }));
     this.deliverApp = deliver ?? contractCheckDelivery;
     this.jobs = new Map();
     this.deliveries = new Map();
@@ -45,7 +49,7 @@ export class FrontDoor {
       this.store.updateOrder(id, 'discovering', 'analyse', 'Inspecting the world', saved.release, runId);
       const current = order.kind === 'change' ? this.store.product(order.product_id, runId) : undefined;
       if (order.kind === 'change' && !current) throw new Error('Change product is not live');
-      const release = await this.prepare(order, current, { version: saved.release });
+      const release = await this.prepare(order, current, { version: saved.release, runId });
       if (!release || typeof release.version !== 'string' || !release.version) {
         throw new Error('No verified app release is available');
       }
@@ -125,7 +129,9 @@ async function connectWorld(url, token) {
   return world;
 }
 
-export async function inspectWorld(order, current, { connect = connectWorld, version: savedVersion = null } = {}) {
+export async function inspectWorld(order, current, {
+  connect = connectWorld, version: savedVersion = null, persistDiscovery
+} = {}) {
   if (!order.world?.mcp_url || !order.world?.factory_token) {
     throw new Error('Order has no world MCP URL or factory token');
   }
@@ -133,6 +139,11 @@ export async function inspectWorld(order, current, { connect = connectWorld, ver
   const tools = await world.listTools();
   console.log(`world tools: ${tools.map(tool => tool.name).join(', ')}`);
   const view = await world.callTool('view', {});
+  if (view?.ok && view.data?.scenario?.id === 'halden-trail') {
+    if (!persistDiscovery) throw new Error('Halden discovery requires durable storage');
+    await discoverHalden(world, view, tools, persistDiscovery);
+    throw new Error('Halden live handler and approval workflow are not implemented; release blocked');
+  }
   if (!view?.ok || view.data?.scenario?.id !== 'factory-contract-check') {
     throw new Error('No verified app adapter is implemented for this world');
   }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { McpClient } from '../src/mcp.js';
-import { discover } from '../src/discovery.js';
+import { discover, discoverHalden } from '../src/discovery.js';
 
 test('MCP client initializes, keeps session, negotiates version and reads paginated tools', async () => {
   const seen = [];
@@ -64,4 +64,37 @@ test('discovery records questions and marks unverified mapping as a default', as
   assert.equal(mold.answers.length, 4);
   assert.equal(mold.defaults[0].source, 'default');
   assert.ok(calls.slice(1).every(call => call.args.question.length <= 500));
+});
+
+test('Halden discovery records persona answers and reads practice policy', async () => {
+  const names = ['ask_person', 'policy_list', 'policy_read', 'mark_build_complete',
+    'report_change_live', 'helpdesk_get_ticket', 'helpdesk_customer_returns', 'helpdesk_reply',
+    'helpdesk_note', 'helpdesk_set_status', 'payments_find_orders', 'payments_get_order',
+    'payments_refund', 'payments_credit', 'payments_label', 'payments_replacement',
+    'payments_exchange', 'teamchat_request_approval'];
+  const calls = [];
+  const world = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === 'ask_person') return { ok: true, data: { reply: 'Not resolved' } };
+      if (name === 'policy_list') return { ok: true, data: { status: 'ok', response: { pages: [{ id: 'returns' }] } } };
+      return { ok: true, data: { status: 'ok', response: { page: { text: 'Returns policy' } } } };
+    }
+  };
+  let saved;
+  const view = { data: { scenario: { id: 'halden-trail' }, run: { clock: '23:00' }, personas: [] } };
+  const result = await discoverHalden(world, view, names.map(name => ({ name })), mold => {
+    saved = structuredClone(mold);
+  });
+  assert.equal(result.answers.length, 6);
+  assert.equal(saved.answers.length, 6);
+  assert.match(saved.answers[4].question, /gift recipient/);
+  assert.match(saved.answers[5].question, /bonus/);
+  assert.equal(saved.practicePolicy.text, 'Returns policy');
+  assert.equal(saved.defaults[0].source, 'default');
+  assert.ok(calls.filter(call => call.name === 'ask_person').every(call => call.args.question.length <= 500));
+});
+
+test('Halden discovery fails explicitly when required services are absent', async () => {
+  await assert.rejects(discoverHalden({}, { data: {} }, [], () => {}), /missing required tools/);
 });
