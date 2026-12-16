@@ -23,6 +23,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS discovery (
         order_id TEXT PRIMARY KEY, mold TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS halden_approvals (
+        case_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, approval_id TEXT,
+        plan TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, outcome TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS halden_approval_ids
+        ON halden_approvals(run_id, approval_id) WHERE approval_id IS NOT NULL;
     `);
   }
 
@@ -83,6 +89,48 @@ export class Store {
   discovery(id, runId = '') {
     const row = this.db.prepare('SELECT mold FROM discovery WHERE order_id=?').get(scoped(runId, id));
     return row && JSON.parse(row.mold);
+  }
+
+  createApproval(caseId, plan, runId) {
+    this.db.prepare(`INSERT OR IGNORE INTO halden_approvals
+      (case_key,run_id,plan) VALUES (?,?,?)`).run(scoped(runId, caseId), runId, JSON.stringify(plan));
+    const saved = this.approvalCase(caseId, runId);
+    if (JSON.stringify(saved.plan) !== JSON.stringify(plan)) {
+      throw new Error('Approval case already exists with different details');
+    }
+    return saved;
+  }
+
+  approvalCase(caseId, runId) {
+    const row = this.db.prepare('SELECT * FROM halden_approvals WHERE case_key=?')
+      .get(scoped(runId, caseId));
+    return row && { ...row, plan: JSON.parse(row.plan), outcome: row.outcome && JSON.parse(row.outcome) };
+  }
+
+  setApprovalId(caseId, runId, approvalId) {
+    const result = this.db.prepare(`UPDATE halden_approvals SET approval_id=?
+      WHERE case_key=? AND (approval_id IS NULL OR approval_id=?)`)
+      .run(approvalId, scoped(runId, caseId), approvalId);
+    if (result.changes !== 1) throw new Error('Approval ID conflicts with existing case');
+  }
+
+  approvalById(approvalId, runId) {
+    const row = this.db.prepare('SELECT * FROM halden_approvals WHERE run_id=? AND approval_id=?')
+      .get(runId, approvalId);
+    return row && { ...row, plan: JSON.parse(row.plan), outcome: row.outcome && JSON.parse(row.outcome) };
+  }
+
+  verifyApproval(approvalId, runId) {
+    const result = this.db.prepare(`UPDATE halden_approvals SET verified=1
+      WHERE run_id=? AND approval_id=? AND outcome IS NULL`).run(runId, approvalId);
+    if (result.changes !== 1) throw new Error('Approval case is missing or already completed');
+  }
+
+  finishApproval(approvalId, runId, outcome) {
+    const result = this.db.prepare(`UPDATE halden_approvals SET outcome=?
+      WHERE run_id=? AND approval_id=? AND outcome IS NULL`)
+      .run(JSON.stringify(outcome), runId, approvalId);
+    if (result.changes !== 1) throw new Error('Approval case is missing or already completed');
   }
 
   close() {

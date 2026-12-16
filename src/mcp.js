@@ -13,6 +13,14 @@ function parseResponse(text, contentType) {
   throw new Error('MCP stream did not contain a response');
 }
 
+export class McpToolError extends Error {
+  constructor(name, message, code) {
+    super(`MCP tool ${name} failed${message ? `: ${message}` : ''}`);
+    this.name = 'McpToolError';
+    this.code = code;
+  }
+}
+
 export class McpClient {
   constructor(url, token, { fetchImpl = fetch, timeoutMs = 35_000 } = {}) {
     const parsed = new URL(url);
@@ -85,7 +93,16 @@ export class McpClient {
     const result = await this.request('tools/call', { name, arguments: args });
     if (result.isError) {
       const message = result.content?.find(item => item.type === 'text')?.text;
-      throw new Error(`MCP tool ${name} failed${message ? `: ${message}` : ''}`);
+      let code;
+      if (message) {
+        try {
+          const parsed = JSON.parse(message);
+          code = parsed?.error?.code ?? parsed?.data?.response?.error;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+      }
+      throw new McpToolError(name, message, code);
     }
     if (result.structuredContent !== undefined) return result.structuredContent;
     const content = result.content?.find(item => item.type === 'text')?.text;

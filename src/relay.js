@@ -25,6 +25,9 @@ export class RelayWorker {
         output = await this.frontDoor.call(item.tool, item.args ?? {}, { runId: item.run_id ?? '' });
       } else if (item.kind === 'probe') {
         output = { status: 404, body: 'No probe endpoint is configured' };
+      } else if (item.kind === 'webhook') {
+        await this.frontDoor.webhook(item.body, item.run_id ?? '');
+        output = {};
       } else {
         throw new Error('Unsupported relay item');
       }

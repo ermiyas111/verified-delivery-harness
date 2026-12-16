@@ -1,5 +1,6 @@
 import { McpClient } from './mcp.js';
 import { discoverHalden } from './discovery.js';
+import { HaldenApprovals } from './halden-approvals.js';
 
 function requiredString(value, name) {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`${name} is required`);
@@ -13,6 +14,16 @@ export class FrontDoor {
       persistDiscovery: mold => store.saveDiscovery(order.order_id, mold, options.runId)
     }));
     this.deliverApp = deliver ?? contractCheckDelivery;
+    this.approvals = new HaldenApprovals(store, async (runId, productId) => {
+      const product = store.product(productId, runId);
+      if (!product) throw new Error('Approval product is not available');
+      const [orderRun, orderId] = JSON.parse(product.order_id);
+      const order = store.order(orderId, orderRun)?.input;
+      if (!order?.world?.mcp_url || !order.world.app_token) {
+        throw new Error('Approval product has no app credentials');
+      }
+      return connectWorld(order.world.mcp_url, order.world.app_token);
+    });
     this.jobs = new Map();
     this.deliveries = new Map();
   }
@@ -120,6 +131,10 @@ export class FrontDoor {
       case 'deliver': return this.deliver(args, runId);
       default: throw new Error('Unknown factory tool');
     }
+  }
+
+  async webhook(body, runId) {
+    return this.approvals.handle(runId, body);
   }
 }
 
