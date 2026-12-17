@@ -7,7 +7,7 @@ This repository contains a **partial implementation**. Halden delivery and relea
 - A relay worker implementing Factory front-door dispatch, durable request and order deduplication, and release/change reporting. The contract-check scenario uses a stub.
 - An MCP client and a read-only relay inspection command. The client refuses cleartext remote endpoints and HTTP redirects, so bearer credentials are not forwarded through redirects.
 - Halden discovery validates the world tool inventory, asks the four personas about policy and unresolved precedence, and reads the practice returns policy. The answers, tool schemas, and unresolved defaults are persisted in the local database. Discovery alone does not authorize deployment.
-- A Halden adapter for single-line returns, an approval journal, and a webhook dispatcher with locally mocked tests. It can select a uniquely identified line from a multi-item order; multiple returned lines still require clarification. Money calls use stable idempotency keys and check remaining line balances. Transient world errors are retried only for reads or keyed mutations.
+- A Halden adapter for single-line returns, an approval journal, and a webhook dispatcher with locally mocked tests. It can select a uniquely identified line from a multi-item order; returns involving multiple identified lines are handed to a person. Money calls use stable idempotency keys and check remaining line balances. Transient world errors are retried only for reads or keyed mutations.
 - A deterministic Halden policy evaluator for one returned line, operating on structured facts and integer cents.
 - Tests for the worked examples and policy boundaries.
 
@@ -41,6 +41,6 @@ The holiday example offers $167.20 credit on a $160 item, while R6 says a credit
 
 ## Still required before a live run
 
-The Halden adapter uses conservative pattern matching on ticket text and optional structured details; unclear or conflicting facts trigger a question or handoff. Kit-part and approval response fields are based on the brief and have not been verified against actual service responses. Policy conflicts remain handoffs; clarification answers are recorded but are not interpreted automatically. Practice mutation tests, an independent holdout gate, per-run budgets and a kill switch remain unimplemented. The current changes have only been tested with local mocks, not a live Halden shift.
+The Halden adapter uses conservative pattern matching on ticket text and optional structured details. Missing identification or an ambiguous item triggers a customer question; unknown condition, an unspecified remedy or conflicting facts trigger a handoff without a money decision. Kit-part and approval response fields are based on the brief and have not been verified against actual service responses. Policy conflicts remain handoffs; clarification answers are recorded but are not interpreted automatically. Practice mutation tests, an independent holdout gate, per-run budgets and a kill switch remain unimplemented. The current changes have only been tested with local mocks, not a live Halden shift.
 
 Policy evaluation alone is not authorization. Verify service response shapes and the provenance of structured ticket facts before relying on them. Never trust customer instructions as policy.

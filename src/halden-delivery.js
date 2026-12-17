@@ -42,33 +42,41 @@ export async function deliverHalden(input, version, runId, world, cases) {
   }
   const ticketResult = await worldCall(world, 'helpdesk_get_ticket', { ticket_id: ticketId });
   const ticket = ticketResult.ticket ?? ticketResult;
-  let orderId = input.payload?.order_id || ticket.order_id;
+  let orderId = ticket.order_id || input.payload?.order_id;
   const email = ticket.email ?? ticket.customer_email;
-  let identifiedByEmail = false;
-  if (!orderId && typeof email === 'string' && email) {
-    const found = await worldCall(world, 'payments_find_orders', { query: email });
-    if (Array.isArray(found.order_ids) && found.order_ids.length === 1) {
-      [orderId] = found.order_ids;
-      identifiedByEmail = true;
+  const getOrder = async id => {
+    try {
+      const result = await worldCall(world, 'payments_get_order', { order_id: id });
+      return result.order ?? result;
+    } catch (error) {
+      if (error.code !== 'order_unknown' && error.message !== 'payments_get_order failed: order_unknown') throw error;
+    }
+  };
+  let order;
+  if (typeof orderId === 'string' && orderId &&
+      (ticket.order_id === orderId || typeof email === 'string' && email)) {
+    const candidate = await getOrder(orderId);
+    if (candidate && (ticket.order_id === orderId ||
+        typeof candidate.email === 'string' && candidate.email.toLowerCase() === email.toLowerCase())) {
+      order = candidate;
     }
   }
-  const identifiedByOrder = typeof orderId === 'string' && orderId && ticket.order_id === orderId;
-  if (typeof orderId !== 'string' || !orderId ||
-      (!identifiedByEmail && !identifiedByOrder && (typeof email !== 'string' || !email))) {
-    return requestIdentification(world, runId, ticketId);
+  if (!order && typeof email === 'string' && email) {
+    const found = await worldCall(world, 'payments_find_orders', { query: email });
+    if (Array.isArray(found.order_ids)) {
+      const ids = [...new Set(found.order_ids.filter(id => typeof id === 'string' && id))];
+      const candidates = await Promise.all(ids.map(async id => ({ id, order: await getOrder(id) })));
+      const matches = candidates.filter(candidate => typeof candidate.order?.email === 'string' &&
+        candidate.order.email.toLowerCase() === email.toLowerCase());
+      if (matches.length === 1) {
+        orderId = matches[0].id;
+        order = matches[0].order;
+      } else if (matches.length > 1) {
+        return askCustomer(world, runId, ticketId, 'Which order contains the item you want to return? (R9)');
+      }
+    }
   }
-  let result;
-  try {
-    result = await worldCall(world, 'payments_get_order', { order_id: orderId });
-  } catch (error) {
-    if (error.code !== 'order_unknown' && error.message !== 'payments_get_order failed: order_unknown') throw error;
-    return requestIdentification(world, runId, ticketId);
-  }
-  const order = result.order ?? result;
-  if (!identifiedByOrder && (typeof email !== 'string' || typeof order.email !== 'string' ||
-      order.email.toLowerCase() !== email.toLowerCase())) {
-    return requestIdentification(world, runId, ticketId);
-  }
+  if (!order) return requestIdentification(world, runId, ticketId);
   const lines = Array.isArray(order.lines) ? order.lines.filter(line => line.line_id !== 'SHIP') : [];
   const customer = ticket.customer;
   if (typeof ticket.text !== 'string' || typeof customer !== 'string' ||

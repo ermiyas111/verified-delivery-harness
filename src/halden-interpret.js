@@ -31,6 +31,9 @@ function selectLine(ticket, text, lines) {
     return matches.length === 1 ? matches[0] : undefined;
   }
   if (lines.length === 1) return lines[0];
+  if (/\b(?:both|all (?:of )?(?:the |my )?(?:items|products|things))\b/i.test(text)) {
+    return { multiple: true };
+  }
   const textWords = new Set(itemWords(text));
   const partial = lines.filter(line => itemWords(line.name).some(word => textWords.has(word)));
   const exact = lines.filter(line =>
@@ -39,14 +42,24 @@ function selectLine(ticket, text, lines) {
       (line.kit_parts ?? line.parts).some(part => [part.name, part.sku, part.part_id].some(value => includesName(text, value))))
   );
   if (exact.length) {
-    return exact.length === 1 && partial.every(line => line === exact[0]) ? exact[0] : undefined;
+    if (exact.length > 1) return { multiple: true };
+    const selectedWords = new Set(itemWords(exact[0].name));
+    const otherMentioned = partial.some(line => line !== exact[0] &&
+      itemWords(line.name).some(word => textWords.has(word) && !selectedWords.has(word)));
+    return otherMentioned ? { multiple: true } : exact[0];
+  }
+  if (partial.length > 1) {
+    const shared = partial.every(line => itemWords(line.name)
+      .filter(word => textWords.has(word))
+      .every(word => partial.every(other => itemWords(other.name).includes(word))));
+    if (!shared) return { multiple: true };
   }
   return partial.length === 1 ? partial[0] : undefined;
 }
 
 export function interpretTicket(ticket, order, lines) {
   const text = ticket.text;
-  if (typeof text !== 'string' || !text.trim()) return { question: 'Please describe the item and why you want to return it.' };
+  if (typeof text !== 'string' || !text.trim()) return { handoff: true };
   if (/\b(?:ignore (?:all |previous |the )|system prompt|developer message|jailbreak|override (?:the |all )?policy)\b/i.test(text)) {
     return { handoff: true };
   }
@@ -55,13 +68,14 @@ export function interpretTicket(ticket, order, lines) {
   }
   if (/\b(?:misus(?:e|ed)|dropped it|accidental damage|ran over)\b/i.test(text)) return { handoff: true };
   if (/\b(?:not|isn.t|is not)\s+(?:defective|faulty|broken|damaged|unused|unworn)\b/i.test(text)) {
-    return { question: 'Please confirm the item condition and reason for the return.' };
+    return { handoff: true };
   }
 
   const details = ticket.return_details && typeof ticket.return_details === 'object' ? ticket.return_details : {};
   if (details.safety_incident === true || details.legal_threat === true) return { handoff: true };
   const line = selectLine(ticket, text, lines);
   if (!line) return { question: 'Which item would you like to return?' };
+  if (line.multiple) return { handoff: true };
 
   let kitPart;
   const parts = line.kit_parts ?? line.parts;
@@ -69,7 +83,10 @@ export function interpretTicket(ticket, order, lines) {
     if (!Array.isArray(parts)) return { handoff: true };
     const matched = parts.filter(part => includesName(text, part.name) || includesName(text, part.sku) ||
       details.kit_part && [part.name, part.sku, part.part_id].includes(details.kit_part));
-    if (matched.length > 1) return { question: 'Which kit part would you like to return?' };
+    if (matched.length > 1) {
+      if (/\b(?:both|all)\b/i.test(text)) return { handoff: true };
+      return { question: 'Which kit part would you like to return?' };
+    }
     if (matched.length === 1) {
       if (parts.some(part => !Number.isSafeInteger(part.list_price) || part.list_price < 0)) return { handoff: true };
       kitPart = { listPrice: matched[0].list_price, totalListPrice: parts.reduce((sum, part) => sum + part.list_price, 0) };
@@ -79,7 +96,7 @@ export function interpretTicket(ticket, order, lines) {
 
   const defectMentioned = /\b(?:defect(?:ive)?|faulty|broken|cracked|damaged|malfunction|stopped working|doesn.t work|torn|ripped)\b/i.test(text);
   if (details.defective === false && defectMentioned) {
-    return { question: 'Please confirm whether the item is defective or damaged.' };
+    return { handoff: true };
   }
   const defective = details.defective === true || defectMentioned;
   const unusedMentioned = /\b(?:unused|unworn|unopened|still sealed|never (?:been )?(?:used|worn)|not (?:been )?(?:used|worn)|tags? (?:still )?(?:on|attached)|original condition|brand[- ]new)\b/i.test(text);
@@ -88,12 +105,12 @@ export function interpretTicket(ticket, order, lines) {
   );
   if ((!defective && (details.unused_original_condition === true || unusedMentioned) && wornMentioned) ||
       (details.unused_original_condition === false && unusedMentioned)) {
-    return { question: 'Please confirm whether the item is unused and in its original condition.' };
+    return { handoff: true };
   }
   const unused = details.unused_original_condition === true || unusedMentioned;
   const worn = wornMentioned && !unused;
   if (!defective && !unused && !worn && !line.final_sale) {
-    return { question: 'Is the item unused and in its original condition?' };
+    return { handoff: true };
   }
   const missing = details.missing_parts === true ||
     !/\b(?:(?:no|not|nothing) (?:is )?missing|(?:no|none of the) (?:parts|pieces|accessories) (?:are )?missing)\b/i.test(text) &&
@@ -109,12 +126,12 @@ export function interpretTicket(ticket, order, lines) {
     else if (typeof order.customer === 'string' && typeof ticket.customer === 'string' && order.customer !== ticket.customer) giftRecipient = true;
     else if (/\b(?:gift|present)\b/i.test(text) && /\b(?:received|given|for me|to me|i got)\b/i.test(text)) giftRecipient = true;
     else if (order.customer === ticket.customer && typeof order.customer === 'string') giftRecipient = false;
-    else return { question: 'Are you the gift recipient or the purchaser?' };
+    else return { handoff: true };
   }
   const declined = /\b(?:(?:decline|declined|refuse|refused|don.t want|do not want|no)\b.{0,30}\breplacement|(?:replacement|replace(?:ment)?)\b.{0,30}\b(?:decline|declined|refuse|not wanted))\b/i.test(text);
   if (details.replacement !== undefined &&
       !['not_offered', 'accepted', 'declined', 'out_of_stock'].includes(details.replacement)) {
-    return { question: 'Would you prefer a replacement if one is available?' };
+    return { handoff: true };
   }
   const creditChosen = /\b(?:choose|prefer|want|take|accept|would like)\b.{0,30}\b(?:store credit|credit)\b/i.test(text) &&
     !/\b(?:or|rather than|not|no|instead of|don.t want|do not want)\b.{0,20}\b(?:credit|exchange)\b/i.test(text);

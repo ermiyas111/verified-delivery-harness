@@ -73,6 +73,14 @@ export class HaldenCases {
     const setStatus = async status => worldCall(world, 'helpdesk_set_status', {
       ticket_id: plan.ticketId, status, idempotency_key: key(runId, plan.ticketId, 'case-status')
     });
+    const handoff = async reason => {
+      await worldCall(world, 'helpdesk_note', {
+        ticket_id: plan.ticketId, text: `${reason} (${clauses})`,
+        idempotency_key: key(runId, plan.ticketId, 'case-handoff-note')
+      });
+      await setStatus('with_person');
+      return { status: 'handled', summary: 'Sent to a person for review.' };
+    };
     let outcome;
     const issueMoney = async () => {
       await worldCall(world, 'payments_label', {
@@ -124,9 +132,7 @@ export class HaldenCases {
       await setStatus('solved');
       outcome = { status: 'handled', summary: 'Return declined.' };
     } else if (decision.action === 'offer_credit_or_exchange') {
-      await sendReply(`We can offer $${(decision.creditOffer / 100).toFixed(2)} in store credit or an exchange. Which would you prefer?`);
-      await setStatus('waiting_on_customer');
-      outcome = { status: 'handled', summary: 'Offered credit or exchange.' };
+      outcome = await handoff(`Eligible for store credit of up to $${(Math.min(decision.creditOffer, plan.facts.pricePaid - plan.facts.alreadyRefunded) / 100).toFixed(2)} or exchange; no choice is recorded.`);
     } else if (decision.action === 'exchange') {
       await worldCall(world, 'payments_label', {
         order_id: plan.orderId, line_id: plan.lineId, free: false,
@@ -145,22 +151,16 @@ export class HaldenCases {
       if (outOfStock) {
         plan.decision = { action: 'exchange_unavailable', clauses: decision.clauses };
         this.store.updateCasePlan(plan.ticketId, runId, plan);
-        await sendReply('The requested exchange is out of stock. Please choose another item or store credit.');
-        await setStatus('waiting_on_customer');
-        outcome = { status: 'handled', summary: 'Exchange unavailable; asked for another choice.' };
+        outcome = await handoff('The requested exchange is out of stock.');
       } else {
         await sendReply('Your exchange has been arranged.');
         await setStatus('solved');
         outcome = { status: 'handled', summary: 'Exchange arranged.' };
       }
     } else if (decision.action === 'exchange_unavailable') {
-      await sendReply('The requested exchange is out of stock. Please choose another item or store credit.');
-      await setStatus('waiting_on_customer');
-      outcome = { status: 'handled', summary: 'Exchange unavailable; asked for another choice.' };
+      outcome = await handoff('The requested exchange is out of stock.');
     } else if (decision.action === 'offer_replacement') {
-      await sendReply('We can offer a replacement. Would you like one?');
-      await setStatus('waiting_on_customer');
-      outcome = { status: 'handled', summary: 'Offered replacement.' };
+      outcome = await handoff('A replacement should be offered before a refund.');
     } else if (decision.action === 'replace') {
       await worldCall(world, 'payments_label', {
         order_id: plan.orderId, line_id: plan.lineId, free: true,

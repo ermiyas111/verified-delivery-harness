@@ -81,12 +81,13 @@ test('holiday extension affects only qualifying delivery dates', async () => {
   after.store.close();
 });
 
-test('natural-language E3 and holiday late credit offer', async () => {
-  for (const [version, amount] of [['1.0.0', '$152.00'], ['2.0.0', '$167.20']]) {
+test('late return without a chosen remedy is handed to a person with a capped credit option', async () => {
+  for (const [version, amount] of [['1.0.0', '$152.00'], ['2.0.0', '$160.00']]) {
     const e3 = fixture({ text: 'My boots are unworn, can I get a refund?', paid: 16000, delivered: '2026-10-20' });
     await e3.run(version);
-    assert.match(e3.calls.find(c => c.name === 'helpdesk_reply').args.text, new RegExp(amount.replace('$', '\\$')));
-    assert.equal(e3.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'waiting_on_customer');
+    assert.match(e3.calls.find(c => c.name === 'helpdesk_note').args.text, new RegExp(amount.replace('$', '\\$')));
+    assert.equal(e3.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'with_person');
+    assert.ok(!e3.calls.some(c => c.name === 'helpdesk_reply'));
     assert.ok(!e3.calls.some(c => c.name === 'payments_refund'));
     e3.store.close();
   }
@@ -192,7 +193,7 @@ test('a late return can exchange for the selected SKU', async () => {
   f.store.close();
 });
 
-test('an unavailable exchange stays unavailable after a partial reply failure', async () => {
+test('an unavailable exchange stays unavailable after a partial handoff failure', async () => {
   const f = fixture({ text: 'My boots are unworn and I would like an exchange.', paid: 16000, delivered: '2026-10-20' });
   const original = f.world.callTool;
   let failReply = true;
@@ -201,7 +202,7 @@ test('an unavailable exchange stays unavailable after a partial reply failure', 
       f.calls.push({ name, args });
       return { ok: true, data: { status: 'error', response: { error: 'out_of_stock' } } };
     }
-    if (name === 'helpdesk_reply' && failReply) {
+    if (name === 'helpdesk_note' && failReply) {
       failReply = false;
       throw new Error('network failure');
     }
@@ -212,14 +213,16 @@ test('an unavailable exchange stays unavailable after a partial reply failure', 
   await assert.rejects(f.run('1.0.0'), /network failure/);
   await f.run('1.0.0');
   assert.equal(f.calls.filter(c => c.name === 'payments_exchange').length, 1);
-  assert.match(f.calls.find(c => c.name === 'helpdesk_reply').args.text, /out of stock/);
+  assert.match(f.calls.find(c => c.name === 'helpdesk_note').args.text, /out of stock/);
+  assert.equal(f.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'with_person');
   f.store.close();
 });
 
-test('conflicting condition statements request clarification without a payment', async () => {
+test('conflicting condition statements are handed off without a payment', async () => {
   const f = fixture({ text: 'The item is unused but I wore it.', paid: 10000 });
   await f.run('1.0.0');
-  assert.match(f.calls.find(c => c.name === 'helpdesk_reply').args.text, /confirm.*unused/i);
+  assert.equal(f.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'with_person');
+  assert.ok(!f.calls.some(c => c.name === 'helpdesk_reply'));
   assert.ok(!f.calls.some(c => c.name === 'payments_refund' || c.name === 'payments_credit'));
   f.store.close();
 });
@@ -288,6 +291,59 @@ test('a ticket email can verify the order supplied in a delivery, but a mismatch
   }
 });
 
+test('an unknown order number falls back to a uniquely matching email', async () => {
+  const f = fixture({ text: 'Unused item, please refund.', paid: 10000 });
+  const original = f.world.callTool;
+  f.world.callTool = async (name, args) => {
+    if (name === 'helpdesk_get_ticket') {
+      f.calls.push({ name, args });
+      return ok({ ticket: { order_id: 'bad-order', email: 'buyer@example.test', customer: 'buyer', text: 'Unused item, please refund.' } });
+    }
+    if (name === 'payments_find_orders') {
+      f.calls.push({ name, args });
+      return ok({ order_ids: ['order'] });
+    }
+    if (name === 'payments_get_order' && args.order_id === 'bad-order') {
+      f.calls.push({ name, args });
+      return { ok: true, data: { status: 'error', response: { error: 'order_unknown' } } };
+    }
+    return original(name, args);
+  };
+  await f.run('1.0.0');
+  assert.equal(f.calls.find(c => c.name === 'payments_refund').args.amount, 9200);
+  assert.ok(!f.calls.some(c => c.name === 'helpdesk_set_status' && c.args.status === 'waiting_on_customer'));
+  f.store.close();
+});
+
+test('a matching email with multiple orders asks which order instead of asking for identification again', async () => {
+  const f = fixture({ text: 'Unused item, please refund.', paid: 10000, missingId: true });
+  const original = f.world.callTool;
+  f.world.callTool = async (name, args) => {
+    if (name === 'helpdesk_get_ticket') {
+      f.calls.push({ name, args });
+      return ok({ ticket: { email: 'buyer@example.test', customer: 'buyer', text: 'Unused item, please refund.' } });
+    }
+    if (name === 'payments_find_orders') {
+      f.calls.push({ name, args });
+      return ok({ order_ids: ['order', 'other'] });
+    }
+    return original(name, args);
+  };
+  await f.run('1.0.0');
+  assert.match(f.calls.find(c => c.name === 'helpdesk_reply').args.text, /which order/i);
+  assert.equal(f.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'waiting_on_customer');
+  assert.ok(!f.calls.some(c => c.name === 'payments_refund'));
+  f.store.close();
+});
+
+test('an identified item with unknown condition goes to a person without asking the customer', async () => {
+  const f = fixture({ text: 'I want to return this item because it does not fit.', paid: 10000 });
+  await f.run('1.0.0');
+  assert.equal(f.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'with_person');
+  assert.ok(!f.calls.some(c => c.name === 'helpdesk_reply' || c.name === 'payments_refund'));
+  f.store.close();
+});
+
 test('a distinctive item name identifies a line in a multi-item order', async () => {
   const f = fixture({ text: 'My jacket is unused, please refund it.', paid: 10000 });
   const original = f.world.callTool;
@@ -323,6 +379,44 @@ test('an item name shared by multiple lines remains ambiguous', async () => {
   await f.run('1.0.0');
   assert.match(f.calls.find(c => c.name === 'helpdesk_reply').args.text, /which item/i);
   assert.ok(!f.calls.some(c => c.name === 'payments_refund'));
+  f.store.close();
+});
+
+test('a full item name disambiguates similar items', async () => {
+  const f = fixture({ text: 'My unused Alpine Jacket does not fit.', paid: 10000 });
+  const original = f.world.callTool;
+  f.world.callTool = async (name, args) => {
+    const result = await original(name, args);
+    if (name === 'payments_get_order') {
+      result.data.response.order.lines[0].name = 'Alpine Jacket';
+      result.data.response.order.lines.push({
+        line_id: 'other', name: 'Summit Jacket', sku: 'SUM-1', paid: 20000, remaining: 20000, final_sale: false
+      });
+    }
+    return result;
+  };
+  await f.run('1.0.0');
+  assert.equal(f.calls.find(c => c.name === 'payments_refund').args.line_id, 'line');
+  assert.ok(!f.calls.some(c => c.name === 'helpdesk_set_status' && c.args.status === 'waiting_on_customer'));
+  f.store.close();
+});
+
+test('explicitly identified multiple items are not treated as missing item selection', async () => {
+  const f = fixture({ text: 'Both the jacket and tent are unused; please refund them.', paid: 10000 });
+  const original = f.world.callTool;
+  f.world.callTool = async (name, args) => {
+    const result = await original(name, args);
+    if (name === 'payments_get_order') {
+      result.data.response.order.lines[0].name = 'Jacket';
+      result.data.response.order.lines.push({
+        line_id: 'other', name: 'Tent', sku: 'TENT-1', paid: 20000, remaining: 20000, final_sale: false
+      });
+    }
+    return result;
+  };
+  await f.run('1.0.0');
+  assert.equal(f.calls.find(c => c.name === 'helpdesk_set_status').args.status, 'with_person');
+  assert.ok(!f.calls.some(c => c.name === 'helpdesk_reply' || c.name === 'payments_refund'));
   f.store.close();
 });
 
