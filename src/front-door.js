@@ -1,5 +1,5 @@
 import { McpClient } from './mcp.js';
-import { discoverHalden } from './discovery.js';
+import { discoverClient, discoverHalden } from './discovery.js';
 import { HaldenApprovals, retryTransient } from './halden-approvals.js';
 import { HaldenCases } from './halden-cases.js';
 import { deliverHalden } from './halden-delivery.js';
@@ -220,7 +220,7 @@ export function parseHaldenChange(text) {
 }
 
 export async function inspectWorld(order, current, {
-  connect = connectWorld, version: savedVersion = null, persistDiscovery, previousMold
+  connect = connectWorld, version: savedVersion = null, persistDiscovery, previousMold, runId = order.run_id ?? ''
 } = {}) {
   if (!order.world?.mcp_url || !order.world?.factory_token) {
     throw new Error('Order has no world MCP URL or factory token');
@@ -229,11 +229,14 @@ export async function inspectWorld(order, current, {
   const tools = await world.listTools();
   console.log(`world tools: ${tools.map(tool => tool.name).join(', ')}`);
   const view = await world.callTool('view', {});
+  const scenario = view?.data?.scenario?.id;
   if (view?.ok && view.data?.scenario?.id === 'halden-trail') {
     if (!persistDiscovery) throw new Error('Halden discovery requires durable storage');
     await discoverHalden(world, view, tools, persistDiscovery, { previousMold });
+  } else if (view?.ok && scenario !== 'factory-contract-check') {
+    if (!persistDiscovery) throw new Error('Client discovery requires durable storage');
+    await discoverClient(world, view, tools, persistDiscovery, { order, runId, previousMold });
   }
-  const scenario = view?.data?.scenario?.id;
   if (!view?.ok || !['factory-contract-check', 'halden-trail'].includes(scenario)) {
     throw new Error('No verified app adapter is implemented for this world');
   }

@@ -7,6 +7,7 @@ This repository contains a **partial implementation**. Halden delivery and relea
 - A relay worker implementing Factory front-door dispatch, durable request and order deduplication, and release/change reporting. The contract-check scenario uses a stub.
 - An MCP client and a read-only relay inspection command. The client refuses cleartext remote endpoints and HTTP redirects, so bearer credentials are not forwarded through redirects.
 - Halden discovery validates the world tool inventory, asks the four personas about policy and unresolved precedence, and reads the practice returns policy. The answers, tool schemas, and unresolved defaults are persisted in the local database. Discovery alone does not authorize deployment.
+- For an unknown client, discovery uses the world's stakeholder IDs, roles and available policy tools. It stores a run-scoped, revisioned mold containing the brief, sources, topic-grouped answers, unverified rules, reasoning and fail-closed defaults. These records are evidence, not executable policy.
 - A Halden adapter for single-line returns, an approval journal, and a webhook dispatcher with locally mocked tests. It can select a uniquely identified line from a multi-item order; returns involving multiple identified lines are handed to a person. Money calls use stable idempotency keys and check remaining line balances. Transient world errors are retried only for reads or keyed mutations.
 - A deterministic Halden policy evaluator for one returned line, operating on structured facts and integer cents.
 - Tests for the worked examples and policy boundaries.
@@ -23,6 +24,8 @@ SIM_HOURS_URL=https://simhours.10academy.org npm run relay:worker
 Keep the worker running in that terminal while using **Check health**, **Check contract**, or starting the `factory-contract-check` scenario. Stop it with Ctrl-C; shutdown may wait for the current long poll. Run only one worker per endpoint and database. Logs include each relay message's receipt, acknowledgment, handling, and reply.
 
 The worker stores state under `.data/factory-relay.sqlite`, including run credentials and request payloads. The directory is git-ignored; protect it like a secret. Do not delete it while a run is active. Set `HARNESS_DB_PATH` to choose another database.
+
+Unknown clients are discovered but not built or deployed: a verified, deterministic adapter is still required. The harness has no unknown-client code or commit generator, including before Friday 06:00 UTC. Known Halden policy evaluation remains versioned and deterministic; stakeholder answers are not automatically treated as authorization.
 
 Post-change deliveries wait for a known pending change to finish reporting live. Changes for one product are serialized, and older tickets use the recorded release active at their first recorded ticket time. A delivery that arrives before the change order itself cannot wait for an unknown change. If a change fails, the previous release is restored and affected deliveries are recorded as deferred for manual review; they are not automatically resumed.
 

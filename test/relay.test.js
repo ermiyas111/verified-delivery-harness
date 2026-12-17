@@ -277,6 +277,37 @@ test('non-contract scenarios cannot start the stub', async () => {
   }, undefined, { connect: async () => world }), /Halden discovery requires durable storage/);
 });
 
+test('an unknown client is discovered and stored but cannot create or activate a product', async () => {
+  const calls = [];
+  const world = {
+    async listTools() { return [{ name: 'view' }, { name: 'ask_person' }]; },
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === 'view') return { ok: true, data: {
+        scenario: { id: 'unknown-client' }, personas: [{ id: 'person-a', role: 'support lead' }]
+      } };
+      if (name === 'ask_person') return { ok: true, data: { reply: 'Further review is required.' } };
+      throw new Error(`unexpected tool ${name}`);
+    }
+  };
+  const store = new Store(':memory:');
+  const front = new FrontDoor(store, { connect: async () => world });
+  front.submitOrder({
+    order_id: 'unknown-order', kind: 'new_product', request_text: 'Create a returns desk.',
+    world: { mcp_url: 'https://world.test', factory_token: 'test' }
+  }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'unknown-order']));
+  const mold = store.discovery('unknown-order', 'run');
+  assert.equal(front.orderStatus({ order_id: 'unknown-order' }, 'run').state, 'failed');
+  assert.equal(mold.productId, 'unknown-order');
+  assert.equal(mold.runId, 'run');
+  assert.equal(mold.policy.executable, false);
+  assert.equal(mold.policy.rules.length, 11);
+  assert.equal(store.product('unknown-order', 'run'), undefined);
+  assert.ok(calls.every(call => ['view', 'ask_person'].includes(call.name)));
+  store.close();
+});
+
 test('resuming a change preserves the version already activated before a crash', async () => {
   const store = new Store(':memory:');
   store.createOrder({ order_id: 'change', kind: 'change', product_id: 'product' });
