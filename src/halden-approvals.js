@@ -5,23 +5,41 @@ export function key(runId, caseId, action) {
   return `halden:${hash}`;
 }
 
-export async function worldCall(world, name, args) {
+const READ_TOOLS = new Set([
+  'helpdesk_get_ticket', 'helpdesk_customer_returns', 'payments_find_orders',
+  'payments_get_order', 'teamchat_get_approval'
+]);
+
+function transient(error) {
+  const code = error?.code ?? error?.cause?.code;
+  const status = error?.status;
+  return ['service_unavailable', 'rate_limited', 'timeout', 'http_503', 503, 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN'].includes(code) ||
+    status === 429 || (status >= 500 && status <= 599) ||
+    ['TimeoutError', 'AbortError'].includes(error?.name);
+}
+
+export async function retryTransient(operation, enabled = true) {
   for (let attempt = 0; ; attempt++) {
-    let result;
-    let code;
     try {
-      result = await world.callTool(name, args);
-      if (result?.ok && result.data?.status === 'ok') return result.data.response;
-      code = result?.data?.response?.error ?? result?.error?.code;
+      return await operation();
     } catch (error) {
-      if (error.code !== 'service_unavailable') throw error;
-      code = error.code;
-    }
-    if (code !== 'service_unavailable' || attempt >= 3) {
-      throw new Error(`${name} failed: ${code ?? 'invalid response'}`);
+      if (attempt >= 3 || !enabled || !transient(error)) throw error;
     }
     await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
   }
+}
+
+export async function worldCall(world, name, args) {
+  return retryTransient(async () => {
+    const result = await world.callTool(name, args);
+    if (result?.ok && result.data?.status === 'ok') return result.data.response;
+    const detail = result?.data?.response?.error ?? result?.error?.code;
+    const code = typeof detail === 'object' && detail !== null ? detail.code : detail;
+    const error = new Error(`${name} failed: ${code ?? 'invalid response'}`);
+    error.code = code;
+    error.status = result?.data?.response?.status_code ?? result?.error?.status;
+    throw error;
+  }, READ_TOOLS.has(name) || Boolean(args?.idempotency_key));
 }
 
 function requireText(value, field) {

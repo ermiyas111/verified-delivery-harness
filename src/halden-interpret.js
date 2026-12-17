@@ -4,6 +4,46 @@ function includesName(text, value) {
   return new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'i').test(text);
 }
 
+const NON_ITEM_WORDS = new Set([
+  'halden', 'trail', 'the', 'and', 'with', 'for', 'size', 'small', 'medium',
+  'large', 'extra', 'black', 'blue', 'green', 'grey', 'gray', 'red', 'white',
+  'mens', 'womens', 'unisex', 'item', 'pack', 'new'
+]);
+
+function itemWords(value) {
+  if (typeof value !== 'string') return [];
+  return value.toLowerCase().match(/[a-z0-9]+/g)?.map(word =>
+    word.length > 4 && word.endsWith('s') && !word.endsWith('ss') ? word.slice(0, -1) : word
+  ).filter(word => word.length >= 4 && !NON_ITEM_WORDS.has(word)) ?? [];
+}
+
+function selectLine(ticket, text, lines) {
+  const details = ticket.return_details && typeof ticket.return_details === 'object' ? ticket.return_details : {};
+  const lineId = details.line_id ?? ticket.line_id;
+  if (lineId) return lines.find(line => line.line_id === lineId);
+  if (typeof details.sku === 'string' && details.sku) {
+    const matches = lines.filter(line => line.sku === details.sku);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  if (typeof details.kit_part === 'string' && details.kit_part) {
+    const matches = lines.filter(line => Array.isArray(line.kit_parts ?? line.parts) &&
+      (line.kit_parts ?? line.parts).some(part => [part.name, part.sku, part.part_id].includes(details.kit_part)));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  if (lines.length === 1) return lines[0];
+  const textWords = new Set(itemWords(text));
+  const partial = lines.filter(line => itemWords(line.name).some(word => textWords.has(word)));
+  const exact = lines.filter(line =>
+    [line.line_id, line.name, line.sku].some(value => includesName(text, value)) ||
+    (Array.isArray(line.kit_parts ?? line.parts) &&
+      (line.kit_parts ?? line.parts).some(part => [part.name, part.sku, part.part_id].some(value => includesName(text, value))))
+  );
+  if (exact.length) {
+    return exact.length === 1 && partial.every(line => line === exact[0]) ? exact[0] : undefined;
+  }
+  return partial.length === 1 ? partial[0] : undefined;
+}
+
 export function interpretTicket(ticket, order, lines) {
   const text = ticket.text;
   if (typeof text !== 'string' || !text.trim()) return { question: 'Please describe the item and why you want to return it.' };
@@ -20,10 +60,7 @@ export function interpretTicket(ticket, order, lines) {
 
   const details = ticket.return_details && typeof ticket.return_details === 'object' ? ticket.return_details : {};
   if (details.safety_incident === true || details.legal_threat === true) return { handoff: true };
-  const lineId = details.line_id;
-  const matches = lines.filter(line => includesName(text, line.name) || includesName(text, line.sku));
-  const line = lineId ? lines.find(item => item.line_id === lineId)
-    : lines.length === 1 ? lines[0] : matches.length === 1 ? matches[0] : undefined;
+  const line = selectLine(ticket, text, lines);
   if (!line) return { question: 'Which item would you like to return?' };
 
   let kitPart;

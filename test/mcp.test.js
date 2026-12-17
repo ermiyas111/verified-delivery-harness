@@ -37,17 +37,20 @@ test('MCP rejects errors and insecure remote URLs', async () => {
 
 test('MCP tool results may contain plain text or report an error', async () => {
   let isError = false;
+  let text = 'answer';
   const client = new McpClient('https://example.test', 'token', {
     fetchImpl: async (_url, options) => {
       const { id } = JSON.parse(options.body);
       return Response.json({
-        jsonrpc: '2.0', id, result: { isError, content: [{ type: 'text', text: 'answer' }] }
+        jsonrpc: '2.0', id, result: { isError, content: [{ type: 'text', text }] }
       });
     }
   });
   assert.equal(await client.callTool('ask_person', {}), 'answer');
   isError = true;
   await assert.rejects(client.callTool('ask_person', {}), /failed: answer/);
+  text = '503 service_unavailable';
+  await assert.rejects(client.callTool('helpdesk_reply', {}), { code: 'service_unavailable' });
 });
 
 test('discovery records questions and marks unverified mapping as a default', async () => {

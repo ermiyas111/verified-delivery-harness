@@ -116,6 +116,36 @@ test('change routes new deliveries to the new version without changing in-flight
   store.close();
 });
 
+test('a post-change delivery waits for the pending release and report', async () => {
+  const store = new Store(':memory:');
+  let finishReport;
+  const report = new Promise(resolve => { finishReport = resolve; });
+  let reportStarted;
+  const started = new Promise(resolve => { reportStarted = resolve; });
+  const front = new FrontDoor(store, {
+    prepare: async order => order.kind === 'change'
+      ? { version: '2.0.0', report: async () => { reportStarted(); await report; } }
+      : { version: '1.0.0' },
+    deliver: async () => ({ status: 'handled' })
+  });
+  front.submitOrder({ order_id: 'p', kind: 'new_product' }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'p']));
+  front.submitOrder({
+    order_id: 'change', product_id: 'p', kind: 'change', virtual_now: '2026-12-14T20:00:00Z'
+  }, 'run');
+  await started;
+  let finished = false;
+  const delivery = front.deliver({
+    request_id: 'post', product_id: 'p', kind: 'ticket.created', virtual_now: '2026-12-14T21:00:00Z',
+    payload: { ticket_id: 'ticket' }
+  }, 'run').then(result => { finished = true; return result; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(finished, false);
+  finishReport();
+  assert.equal((await delivery).served_by_version, '2.0.0');
+  store.close();
+});
+
 test('contract-check release omits webhook URL and reports change', async () => {
   const calls = [];
   const world = {

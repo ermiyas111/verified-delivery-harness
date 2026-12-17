@@ -42,8 +42,15 @@ test('local Halden build, delivery replay, approval and holiday change', async (
     }
   };
   const credentials = [];
+  let appConnectionFails = true;
   const connect = async (url, token) => {
     credentials.push({ url, token });
+    if (token === 'app' && appConnectionFails) {
+      appConnectionFails = false;
+      const error = new Error('World temporarily unavailable');
+      error.status = 503;
+      throw error;
+    }
     return world;
   };
   const store = new Store(':memory:');
@@ -96,8 +103,56 @@ test('local Halden build, delivery replay, approval and holiday change', async (
   const queued = await front.deliver(delivery('ticket-before-change'), 'run');
   assert.equal(queued.status, 'handled');
   assert.equal(queued.served_by_version, '1.0.0');
+  const repeatedOldTicket = await front.deliver({
+    ...delivery('request-before-change-replay'), virtual_now: '2026-12-14T18:00:00Z',
+    payload: { ticket_id: 'ticket-before-change', order_id: 'order' }
+  }, 'run');
+  assert.equal(repeatedOldTicket.served_by_version, '1.0.0');
   assert.ok(credentials.some(item => item.token === 'factory'));
-  assert.ok(credentials.some(item => item.token === 'app'));
+  assert.ok(credentials.filter(item => item.token === 'app').length >= 2);
+  store.close();
+});
+
+test('a ticket first seen before the change keeps its opening policy after clarification', async () => {
+  const store = new Store(':memory:');
+  const calls = [];
+  let text = 'My item is unused.';
+  const world = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === 'helpdesk_get_ticket') return service({ ticket: { order_id: 'o', customer: 'c', text } });
+      if (name === 'payments_get_order') return service({ order: {
+        delivered_on: '2026-12-01', dispute_open: false, gift: false,
+        lines: [
+          { line_id: 'jacket', name: 'Alpine Jacket', paid: 18000, remaining: 18000, final_sale: false },
+          { line_id: 'tent', name: 'Summit Tent', paid: 22000, remaining: 22000, final_sale: false }
+        ]
+      } });
+      if (name === 'helpdesk_customer_returns') return service({ count: 0 });
+      return service({});
+    }
+  };
+  const front = new FrontDoor(store, {
+    prepare: async order => ({ version: order.kind === 'change' ? '2.0.0' : '1.0.0' }),
+    connect: async () => world
+  });
+  const worldConfig = { mcp_url: 'https://world.test', app_token: 'app' };
+  store.saveDiscovery('initial', { scenario: { id: 'halden-trail' } }, 'run');
+  front.submitOrder({ order_id: 'initial', kind: 'new_product', world: worldConfig }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'initial']));
+  const base = { product_id: 'initial', kind: 'ticket.created', payload: { ticket_id: 't', order_id: 'o' } };
+  await front.deliver({ ...base, request_id: 'first', virtual_now: '2026-12-14T19:30:00Z' }, 'run');
+  assert.match(calls.find(call => call.name === 'helpdesk_reply').args.text, /which item/i);
+  store.saveDiscovery('change', { scenario: { id: 'halden-trail' } }, 'run');
+  front.submitOrder({
+    order_id: 'change', product_id: 'initial', kind: 'change', world: worldConfig,
+    virtual_now: '2026-12-14T20:00:00Z'
+  }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'change']));
+  text = 'My jacket is unused.';
+  const result = await front.deliver({ ...base, request_id: 'again', virtual_now: '2026-12-14T21:00:00Z' }, 'run');
+  assert.equal(result.served_by_version, '1.0.0');
+  assert.equal(calls.find(call => call.name === 'payments_refund').args.amount, 17200);
   store.close();
 });
 

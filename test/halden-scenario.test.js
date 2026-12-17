@@ -4,6 +4,7 @@ import { Store } from '../src/store.js';
 import { HaldenApprovals } from '../src/halden-approvals.js';
 import { HaldenCases } from '../src/halden-cases.js';
 import { deliverHalden } from '../src/halden-delivery.js';
+import { interpretTicket } from '../src/halden-interpret.js';
 
 const ok = response => ({ ok: true, data: { status: 'ok', response } });
 
@@ -285,6 +286,82 @@ test('a ticket email can verify the order supplied in a delivery, but a mismatch
     if (!matches) assert.match(f.calls.find(c => c.name === 'helpdesk_reply').args.text, /order number or the email/);
     f.store.close();
   }
+});
+
+test('a distinctive item name identifies a line in a multi-item order', async () => {
+  const f = fixture({ text: 'My jacket is unused, please refund it.', paid: 10000 });
+  const original = f.world.callTool;
+  f.world.callTool = async (name, args) => {
+    const result = await original(name, args);
+    if (name === 'payments_get_order') {
+      result.data.response.order.lines[0].name = 'Alpine Jacket - Blue';
+      result.data.response.order.lines.push({
+        line_id: 'other', name: 'Summit Tent', sku: 'TENT-1', paid: 20000, remaining: 20000, final_sale: false
+      });
+    }
+    return result;
+  };
+  await f.run('1.0.0');
+  assert.equal(f.calls.find(c => c.name === 'payments_refund').args.line_id, 'line');
+  assert.ok(!f.calls.some(c => c.name === 'helpdesk_reply' && /which item/i.test(c.args.text)));
+  f.store.close();
+});
+
+test('an item name shared by multiple lines remains ambiguous', async () => {
+  const f = fixture({ text: 'My jacket is unused, please refund it.', paid: 10000 });
+  const original = f.world.callTool;
+  f.world.callTool = async (name, args) => {
+    const result = await original(name, args);
+    if (name === 'payments_get_order') {
+      result.data.response.order.lines[0].name = 'Alpine Jacket - Blue';
+      result.data.response.order.lines.push({
+        line_id: 'other', name: 'Summit Jacket - Red', sku: 'JACKET-2', paid: 20000, remaining: 20000, final_sale: false
+      });
+    }
+    return result;
+  };
+  await f.run('1.0.0');
+  assert.match(f.calls.find(c => c.name === 'helpdesk_reply').args.text, /which item/i);
+  assert.ok(!f.calls.some(c => c.name === 'payments_refund'));
+  f.store.close();
+});
+
+test('a structured SKU or kit-part reference selects its unique order line', () => {
+  const lines = [
+    { line_id: 'a', name: 'Alpine Jacket', sku: 'JACKET' },
+    { line_id: 'b', name: 'Camp Kit', sku: 'KIT',
+      parts: [{ name: 'pan', sku: 'PAN', list_price: 6000 }, { name: 'pot', sku: 'POT', list_price: 8000 }] }
+  ];
+  const order = { gift: false };
+  const sku = interpretTicket({ text: 'Unused item.', return_details: { sku: 'JACKET' } }, order, lines);
+  assert.equal(sku.line.line_id, 'a');
+  const part = interpretTicket({ text: 'Unused part.', return_details: { kit_part: 'PAN' } }, order, lines);
+  assert.equal(part.line.line_id, 'b');
+  assert.deepEqual(part.facts.kitPart, { listPrice: 6000, totalListPrice: 14000 });
+  const missing = interpretTicket({ text: 'Unused item.', return_details: { sku: 'UNKNOWN' } }, order, lines);
+  assert.match(missing.question, /which item/i);
+});
+
+test('HTTP 503 during a helpdesk reply retries with the same idempotency key', async () => {
+  const f = fixture({ text: 'This jacket is unused, tags on.', paid: 18000 });
+  const original = f.world.callTool;
+  let first = true;
+  f.world.callTool = async (name, args) => {
+    if (name === 'helpdesk_reply' && first) {
+      first = false;
+      f.calls.push({ name, args });
+      const error = new Error('HTTP 503');
+      error.status = 503;
+      throw error;
+    }
+    return original(name, args);
+  };
+  await f.run('1.0.0');
+  const replies = f.calls.filter(c => c.name === 'helpdesk_reply');
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0].args.idempotency_key, replies[1].args.idempotency_key);
+  assert.equal(f.calls.filter(c => c.name === 'payments_refund').length, 1);
+  f.store.close();
 });
 
 test('natural-language E8, E9 and E10: safety, kit proration and repeat returns', async () => {

@@ -7,7 +7,7 @@ This repository contains a **partial implementation**. Halden delivery and relea
 - A relay worker implementing Factory front-door dispatch, durable request and order deduplication, and release/change reporting. The contract-check scenario uses a stub.
 - An MCP client and a read-only relay inspection command. The client refuses cleartext remote endpoints and HTTP redirects, so bearer credentials are not forwarded through redirects.
 - Halden discovery validates the world tool inventory, asks the four personas about policy and unresolved precedence, and reads the practice returns policy. The answers, tool schemas, and unresolved defaults are persisted in the local database. Discovery alone does not authorize deployment.
-- A Halden adapter for single-line returns, an approval journal, and a webhook dispatcher with locally mocked tests. Money calls use stable idempotency keys and check remaining line balances.
+- A Halden adapter for single-line returns, an approval journal, and a webhook dispatcher with locally mocked tests. It can select a uniquely identified line from a multi-item order; multiple returned lines still require clarification. Money calls use stable idempotency keys and check remaining line balances. Transient world errors are retried only for reads or keyed mutations.
 - A deterministic Halden policy evaluator for one returned line, operating on structured facts and integer cents.
 - Tests for the worked examples and policy boundaries.
 
@@ -23,6 +23,8 @@ SIM_HOURS_URL=https://simhours.10academy.org npm run relay:worker
 Keep the worker running in that terminal while using **Check health**, **Check contract**, or starting the `factory-contract-check` scenario. Stop it with Ctrl-C; shutdown may wait for the current long poll. Run only one worker per endpoint and database. Logs include each relay message's receipt, acknowledgment, handling, and reply.
 
 The worker stores state under `.data/factory-relay.sqlite`, including run credentials and request payloads. The directory is git-ignored; protect it like a secret. Do not delete it while a run is active. Set `HARNESS_DB_PATH` to choose another database.
+
+Post-change deliveries wait for a known pending change to finish reporting live. Repeat ticket deliveries use the first recorded ticket time for policy selection; a delivery that arrives before the change order itself cannot wait for an unknown change.
 
 To inspect the relay without consuming messages:
 

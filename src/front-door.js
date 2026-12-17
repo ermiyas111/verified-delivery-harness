@@ -1,6 +1,6 @@
 import { McpClient } from './mcp.js';
 import { discoverHalden } from './discovery.js';
-import { HaldenApprovals } from './halden-approvals.js';
+import { HaldenApprovals, retryTransient } from './halden-approvals.js';
 import { HaldenCases } from './halden-cases.js';
 import { deliverHalden } from './halden-delivery.js';
 
@@ -11,10 +11,10 @@ function requiredString(value, name) {
 export class FrontDoor {
   constructor(store, { prepare, deliver, connect = connectWorld } = {}) {
     this.store = store;
-    this.connect = connect;
+    this.connect = (url, token) => retryTransient(() => connect(url, token));
     this.prepare = prepare ?? ((order, current, options) => inspectWorld(order, current, {
       ...options,
-      connect,
+      connect: this.connect,
       persistDiscovery: mold => store.saveDiscovery(order.order_id, mold, options.runId)
     }));
     this.deliverApp = deliver;
@@ -112,6 +112,18 @@ export class FrontDoor {
   }
 
   async executeDelivery(input, runId) {
+    const ticketTime = input.kind === 'ticket.created' && typeof input.payload?.ticket_id === 'string'
+      ? this.store.firstTicketTime(input.product_id, input.payload.ticket_id, runId) ?? input.virtual_now
+      : input.virtual_now;
+    for (const change of this.store.pendingChanges(input.product_id, runId)) {
+      const effectiveTime = change.input.virtual_now;
+      if (effectiveTime && ticketTime && Date.parse(ticketTime) <= Date.parse(effectiveTime)) continue;
+      this.startOrder(change.input.order_id, runId);
+      await this.jobs.get(JSON.stringify([runId, change.input.order_id]));
+      if (this.store.order(change.input.order_id, runId).state !== 'live') {
+        throw new Error('Pending change could not be activated');
+      }
+    }
     const product = this.store.product(input.product_id, runId);
     let output;
     if (!product) {
@@ -129,9 +141,9 @@ export class FrontDoor {
       } else if (mold?.scenario?.id === 'halden-trail') {
         if (!order?.world?.mcp_url || !order.world.app_token) throw new Error('Missing app credentials');
         let version = product.version;
-        if (order.kind === 'change' && order.virtual_now && input.virtual_now) {
+        if (order.kind === 'change' && order.virtual_now && ticketTime) {
           const changeTime = Date.parse(order.virtual_now);
-          const deliveryTime = Date.parse(input.virtual_now);
+          const deliveryTime = Date.parse(ticketTime);
           if (!Number.isFinite(changeTime) || !Number.isFinite(deliveryTime)) {
             throw new Error('Invalid virtual time for change routing');
           }
@@ -142,7 +154,7 @@ export class FrontDoor {
           }
         }
         const world = await this.connect(order.world.mcp_url, order.world.app_token);
-        output = await deliverHalden(input, version, runId, world, this.haldenCases);
+        output = await deliverHalden({ ...input, virtual_now: ticketTime }, version, runId, world, this.haldenCases);
         output = { ...output, served_by_version: output.served_by_version ?? version };
       } else {
         output = await contractCheckDelivery(input);
@@ -172,7 +184,7 @@ export class FrontDoor {
 }
 
 async function connectWorld(url, token) {
-  const world = new McpClient(url, token);
+  const world = new McpClient(url, token, { timeoutMs: 15_000 });
   await world.connect();
   return world;
 }

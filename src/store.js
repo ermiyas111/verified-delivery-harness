@@ -50,6 +50,23 @@ export class Store {
       .map(row => JSON.parse(row.order_id));
   }
 
+  pendingChanges(productId, runId = '') {
+    return this.pendingOrders().filter(([orderRun, orderId]) => {
+      if (orderRun !== runId) return false;
+      const input = this.order(orderId, orderRun).input;
+      return input.kind === 'change' && input.product_id === productId;
+    }).map(([, orderId]) => this.order(orderId, runId));
+  }
+
+  firstTicketTime(productId, ticketId, runId = '') {
+    const row = this.db.prepare(`SELECT json_extract(input, '$.virtual_now') AS virtual_now
+      FROM deliveries WHERE product_id=? AND json_extract(request_id, '$[0]')=?
+      AND json_extract(input, '$.kind')='ticket.created'
+      AND json_extract(input, '$.payload.ticket_id')=? ORDER BY rowid LIMIT 1`)
+      .get(productId, runId, ticketId);
+    return row?.virtual_now;
+  }
+
   updateOrder(id, state, stage, note, release = null, runId = '') {
     this.db.prepare('UPDATE orders SET state=?, stage=?, note=?, release=? WHERE order_id=?')
       .run(state, stage, note, release, scoped(runId, id));

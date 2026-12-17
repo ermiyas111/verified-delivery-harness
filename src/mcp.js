@@ -52,7 +52,11 @@ export class McpClient {
       signal: AbortSignal.timeout(this.timeoutMs),
       body: JSON.stringify({ jsonrpc: '2.0', ...(notification ? {} : { id }), method, params })
     });
-    if (!response.ok) throw new Error(`MCP ${method} failed with HTTP ${response.status}`);
+    if (!response.ok) {
+      const error = new Error(`MCP ${method} failed with HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
     const sessionId = response.headers.get('mcp-session-id');
     if (sessionId) this.sessionId = sessionId;
     const text = await response.text();
@@ -101,6 +105,7 @@ export class McpClient {
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
         }
+        if (!code && /\bservice_unavailable\b/i.test(message)) code = 'service_unavailable';
       }
       throw new McpToolError(name, message, code);
     }
