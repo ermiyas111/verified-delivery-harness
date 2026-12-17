@@ -13,7 +13,8 @@ const READ_TOOLS = new Set([
 function transient(error) {
   const code = error?.code ?? error?.cause?.code;
   const status = error?.status;
-  return ['service_unavailable', 'rate_limited', 'timeout', 'http_503', 503, 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN'].includes(code) ||
+  return ['service_unavailable', 'temporarily_unavailable', 'temporary_error', 'transient_error',
+    'rate_limited', 'timeout', 'http_503', 503, 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN'].includes(code) ||
     status === 429 || (status >= 500 && status <= 599) ||
     ['TimeoutError', 'AbortError'].includes(error?.name);
 }

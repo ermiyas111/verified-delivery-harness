@@ -32,9 +32,12 @@ export class RelayWorker {
         throw new Error('Unsupported relay item');
       }
       response = { message_id: id, output };
-      this.log(`relay handled id=${id}`);
+      const version = item.kind === 'call' && item.tool === 'deliver'
+        ? ` version=${output?.served_by_version ?? 'unavailable'}` : '';
+      this.log(`relay handled id=${id}${version}`);
     } catch (error) {
-      this.log(`relay handler failed id=${id}: ${error.message}`);
+      const version = item.kind === 'call' && item.tool === 'deliver' ? ' version=unavailable' : '';
+      this.log(`relay handler failed id=${id}${version}: ${error.message}`);
       response = { message_id: id, error: { code: 'handler_error', message: 'Relay handler failed' } };
     }
     let result;

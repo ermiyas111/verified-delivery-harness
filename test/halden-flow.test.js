@@ -13,6 +13,7 @@ const service = response => ({ ok: true, data: { status: 'ok', response } });
 test('local Halden build, delivery replay, approval and holiday change', async () => {
   const calls = [];
   let amount = 18000;
+  let replyUnavailable = true;
   const world = {
     async listTools() { return names.map(name => ({ name })); },
     async callTool(name, args) {
@@ -34,6 +35,10 @@ test('local Halden build, delivery replay, approval and holiday change', async (
         lines: [{ line_id: 'line', paid: amount, remaining: amount, final_sale: false }]
       } });
       if (name === 'helpdesk_customer_returns') return service({ count: 0 });
+      if (name === 'helpdesk_reply' && replyUnavailable) {
+        replyUnavailable = false;
+        return { ok: true, data: { status: 'error', response: { error: 'service_unavailable' } } };
+      }
       if (name === 'teamchat_request_approval') return service({ approval_id: `approval-${args.subject}` });
       if (name === 'teamchat_get_approval') return service({
         approval: { subject: 'ticket2', amount: 41200, status: 'approved' }
@@ -71,6 +76,10 @@ test('local Halden build, delivery replay, approval and holiday change', async (
   const first = await front.deliver(delivery('ticket1'), 'run');
   assert.equal(first.status, 'handled');
   assert.equal(first.served_by_version, '1.0.0');
+  const replies = calls.filter(call => call.name === 'helpdesk_reply');
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0].args.idempotency_key, replies[1].args.idempotency_key);
+  assert.equal(calls.filter(call => call.name === 'payments_refund').length, 1);
   const count = calls.length;
   assert.deepEqual(await front.deliver(delivery('ticket1'), 'run'), first);
   assert.equal(calls.length, count);
@@ -91,9 +100,15 @@ test('local Halden build, delivery replay, approval and holiday change', async (
   assert.equal(front.orderStatus({ order_id: 'change' }, 'run').state, 'live');
   assert.equal(calls.find(call => call.name === 'report_change_live').args.version, '2.0.0');
   amount = 18000;
+  const refundsBeforePostChange = calls.filter(call => call.name === 'payments_refund').length;
   const postChange = await front.deliver({ ...delivery('ticket3'), virtual_now: '2026-12-14T17:00:00Z' }, 'run');
   assert.equal(postChange.status, 'deferred');
   assert.equal(postChange.served_by_version, '2.0.0');
+  assert.equal(calls.find(call => call.name === 'teamchat_request_approval' && call.args.subject === 'ticket3').args.amount, 17200);
+  assert.equal(calls.filter(call => call.name === 'payments_refund').length, refundsBeforePostChange);
+  const afterChangeCount = calls.length;
+  assert.deepEqual(await front.deliver({ ...delivery('ticket3'), virtual_now: '2026-12-14T17:00:00Z' }, 'run'), postChange);
+  assert.equal(calls.length, afterChangeCount);
   const refundsBeforeReplay = calls.filter(call => call.name === 'payments_refund').length;
   const replay = await front.deliver({
     ...delivery('request-replay'), payload: { ticket_id: 'ticket1', order_id: 'order' }
@@ -153,6 +168,50 @@ test('a ticket first seen before the change keeps its opening policy after clari
   const result = await front.deliver({ ...base, request_id: 'again', virtual_now: '2026-12-14T21:00:00Z' }, 'run');
   assert.equal(result.served_by_version, '1.0.0');
   assert.equal(calls.find(call => call.name === 'payments_refund').args.amount, 17200);
+  store.close();
+});
+
+test('queued tickets use the actual prior release, not an inferred major version', async () => {
+  const store = new Store(':memory:');
+  const calls = [];
+  const world = {
+    async callTool(name, args) {
+      calls.push({ name, args });
+      if (name === 'helpdesk_get_ticket') return service({ ticket: {
+        order_id: 'o', customer: 'c', text: 'Unused item, please refund.'
+      } });
+      if (name === 'payments_get_order') return service({ order: {
+        delivered_on: '2026-11-15', dispute_open: false, gift: false,
+        lines: [{ line_id: 'line', paid: 10000, remaining: 10000, final_sale: false }]
+      } });
+      if (name === 'helpdesk_customer_returns') return service({ count: 0 });
+      return service({});
+    }
+  };
+  const versions = { initial: '1.5.0', change1: '2.7.0', change2: '3.2.0' };
+  const credentials = [];
+  const front = new FrontDoor(store, {
+    prepare: async order => ({ version: versions[order.order_id] }),
+    connect: async (_url, token) => { credentials.push(token); return world; }
+  });
+  const worldConfig = { mcp_url: 'https://world.test', app_token: 'app' };
+  const request = 'Holiday policy: November 15 to December 31 get 45 days; credit bonus 10%; approval limit $150.';
+  for (const [id, input] of [
+    ['initial', { kind: 'new_product' }],
+    ['change1', { kind: 'change', product_id: 'initial', virtual_now: '2026-12-19T20:00:00Z', request_text: request }],
+    ['change2', { kind: 'change', product_id: 'initial', virtual_now: '2026-12-20T20:00:00Z', request_text: request }]
+  ]) {
+    store.saveDiscovery(id, { scenario: { id: 'halden-trail' } }, 'run');
+    front.submitOrder({ order_id: id, world: { ...worldConfig, app_token: id }, ...input }, 'run');
+    await front.jobs.get(JSON.stringify(['run', id]));
+  }
+  const result = await front.deliver({
+    request_id: 'queued', product_id: 'initial', kind: 'ticket.created',
+    virtual_now: '2026-12-20T12:00:00Z', payload: { ticket_id: 't', order_id: 'o' }
+  }, 'run');
+  assert.equal(result.served_by_version, '2.7.0');
+  assert.deepEqual(credentials, ['change1']);
+  assert.equal(calls.find(call => call.name === 'payments_refund').args.amount, 9200);
   store.close();
 });
 

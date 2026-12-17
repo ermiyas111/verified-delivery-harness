@@ -32,7 +32,7 @@ async function askCustomer(world, runId, ticketId, question) {
   return { status: 'handled', summary: 'Requested clarification from customer.' };
 }
 
-export async function deliverHalden(input, version, runId, world, cases) {
+export async function deliverHalden(input, version, runId, world, cases, policy = version === '1.0.0' ? 'v1' : 'holiday') {
   if (input.kind !== 'ticket.created') {
     return { status: 'rejected', summary: 'Unsupported delivery kind.' };
   }
@@ -112,7 +112,7 @@ export async function deliverHalden(input, version, runId, world, cases) {
   };
   return cases.handle(runId, {
     ticketId, productId: input.product_id, orderId, lineId: selected.line_id,
-    customer, version, policy: version === '1.0.0' ? 'v1' : 'holiday', facts,
+    customer, version, policy, facts,
     choice: interpreted.choice, exchangeSku: interpreted.exchangeSku
   }, world);
 }

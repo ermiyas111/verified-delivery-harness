@@ -24,7 +24,9 @@ Keep the worker running in that terminal while using **Check health**, **Check c
 
 The worker stores state under `.data/factory-relay.sqlite`, including run credentials and request payloads. The directory is git-ignored; protect it like a secret. Do not delete it while a run is active. Set `HARNESS_DB_PATH` to choose another database.
 
-Post-change deliveries wait for a known pending change to finish reporting live. Repeat ticket deliveries use the first recorded ticket time for policy selection; a delivery that arrives before the change order itself cannot wait for an unknown change.
+Post-change deliveries wait for a known pending change to finish reporting live. Changes for one product are serialized, and older tickets use the recorded release active at their first recorded ticket time. A delivery that arrives before the change order itself cannot wait for an unknown change. If a change fails, the previous release is restored and affected deliveries are recorded as deferred for manual review; they are not automatically resumed.
+
+The Halden change parser only accepts the known holiday-order text and its concise test equivalent (45-day window for November 15–December 31 deliveries, 10% late-credit bonus and $150 approval threshold). Other wording or policy updates fail closed and need an implemented, verified policy adapter.
 
 To inspect the relay without consuming messages:
 

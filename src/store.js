@@ -58,6 +58,28 @@ export class Store {
     }).map(([, orderId]) => this.order(orderId, runId));
   }
 
+  failedChanges(productId, runId = '') {
+    return this.db.prepare("SELECT input FROM orders WHERE state='failed' AND json_extract(order_id, '$[0]')=?")
+      .all(runId).map(row => JSON.parse(row.input))
+      .filter(input => input.kind === 'change' && input.product_id === productId);
+  }
+
+  releaseAt(productId, runId, virtualTime) {
+    const rows = this.db.prepare("SELECT input, release FROM orders WHERE state='live' AND release IS NOT NULL AND json_extract(order_id, '$[0]')=?")
+      .all(runId);
+    const orders = rows.map(row => ({ input: JSON.parse(row.input), version: row.release }))
+      .filter(row => (row.input.product_id ?? row.input.order_id) === productId);
+    if (orders.some(row => row.input.kind === 'change' && !row.input.virtual_now)) return undefined;
+    let release = orders.find(row => row.input.kind === 'new_product');
+    const changes = orders.filter(row => row.input.kind === 'change' && row.input.virtual_now);
+    changes.sort((a, b) => Date.parse(a.input.virtual_now) - Date.parse(b.input.virtual_now));
+    for (const change of changes) {
+      if (!Number.isFinite(Date.parse(change.input.virtual_now))) throw new Error('Invalid virtual time for change routing');
+      if (Date.parse(virtualTime) > Date.parse(change.input.virtual_now)) release = change;
+    }
+    return release;
+  }
+
   firstTicketTime(productId, ticketId, runId = '') {
     const row = this.db.prepare(`SELECT json_extract(input, '$.virtual_now') AS virtual_now
       FROM deliveries WHERE product_id=? AND json_extract(request_id, '$[0]')=?
@@ -87,6 +109,15 @@ export class Store {
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
+    }
+  }
+
+  restoreProduct(productId, previous, runId = '') {
+    if (previous) {
+      this.db.prepare('UPDATE products SET version=?, order_id=? WHERE product_id=?')
+        .run(previous.version, previous.order_id, scoped(runId, productId));
+    } else {
+      this.db.prepare('DELETE FROM products WHERE product_id=?').run(scoped(runId, productId));
     }
   }
 

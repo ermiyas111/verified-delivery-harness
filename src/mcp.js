@@ -65,7 +65,15 @@ export class McpClient {
     if (message.jsonrpc !== '2.0' || message.id !== id) {
       throw new Error(`MCP ${method} returned an invalid response`);
     }
-    if (message.error) throw new Error(`MCP ${method} failed: ${message.error.message}`);
+    if (message.error) {
+      const error = new Error(`MCP ${method} failed: ${message.error.message}`);
+      error.code = message.error.data?.code ?? message.error.code;
+      error.status = message.error.data?.status ?? message.error.data?.status_code;
+      if (/\b(?:service_unavailable|temporarily unavailable|HTTP 503)\b/i.test(message.error.message ?? '')) {
+        error.code = 'service_unavailable';
+      }
+      throw error;
+    }
     if (!Object.hasOwn(message, 'result')) throw new Error(`MCP ${method} omitted its result`);
     return message.result;
   }
@@ -105,7 +113,7 @@ export class McpClient {
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
         }
-        if (!code && /\bservice_unavailable\b/i.test(message)) code = 'service_unavailable';
+        if (/\b(?:service_unavailable|temporarily unavailable|HTTP 503)\b/i.test(message)) code = 'service_unavailable';
       }
       throw new McpToolError(name, message, code);
     }

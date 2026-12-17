@@ -53,6 +53,18 @@ test('MCP tool results may contain plain text or report an error', async () => {
   await assert.rejects(client.callTool('helpdesk_reply', {}), { code: 'service_unavailable' });
 });
 
+test('MCP preserves temporary JSON-RPC errors for safe retries', async () => {
+  const client = new McpClient('https://example.test', 'token', {
+    fetchImpl: async (_url, options) => {
+      const { id } = JSON.parse(options.body);
+      return Response.json({ jsonrpc: '2.0', id, error: {
+        code: -32000, message: 'temporarily unavailable', data: { status: 503 }
+      } });
+    }
+  });
+  await assert.rejects(client.callTool('helpdesk_reply', {}), { code: 'service_unavailable', status: 503 });
+});
+
 test('discovery records questions and marks unverified mapping as a default', async () => {
   const calls = [];
   const client = {

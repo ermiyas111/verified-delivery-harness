@@ -4,7 +4,7 @@ import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
-import { FrontDoor, inspectWorld } from '../src/front-door.js';
+import { FrontDoor, inspectWorld, parseHaldenChange } from '../src/front-door.js';
 import { RelayWorker } from '../src/relay.js';
 
 test('relay acknowledges and replies to health and calls; handler failures are explicit', async () => {
@@ -57,6 +57,19 @@ test('worker polls, acknowledges, dispatches and replies', async () => {
   assert.ok(calls.find(call => call.name === 'endpoint_inbox_ack'));
   assert.equal(calls.find(call => call.name === 'endpoint_reply').args.output.contract_version, '1');
   store.close();
+});
+
+test('relay traces identify the serving version, or explicitly say it is unavailable', async () => {
+  const logs = [];
+  const relay = { async callTool(name) { return name === 'endpoint_reply' ? { status: 'accepted' } : {}; } };
+  const front = { async call(_tool, args) {
+    return args.ok ? { status: 'handled', served_by_version: '2.0.0' } : { status: 'rejected' };
+  } };
+  const worker = new RelayWorker(relay, front, { log: line => logs.push(line) });
+  await worker.handle({ message_id: 'm1', kind: 'call', tool: 'deliver', args: { ok: true } });
+  await worker.handle({ message_id: 'm2', kind: 'call', tool: 'deliver', args: {} });
+  assert.ok(logs.some(line => line.includes('handled id=m1 version=2.0.0')));
+  assert.ok(logs.some(line => line.includes('handled id=m2 version=unavailable')));
 });
 
 test('orders are deduplicated and deliveries replay one result, including concurrently', async () => {
@@ -146,6 +159,92 @@ test('a post-change delivery waits for the pending release and report', async ()
   store.close();
 });
 
+test('a failed release report restores the previous version and defers post-change traffic', async () => {
+  const store = new Store(':memory:');
+  let delivered = 0;
+  const front = new FrontDoor(store, {
+    prepare: async order => order.kind === 'change'
+      ? { version: '2.0.0', report: async () => { throw new Error('report failed'); } }
+      : { version: '1.0.0' },
+    deliver: async () => { delivered++; return { status: 'handled' }; }
+  });
+  front.submitOrder({ order_id: 'p', kind: 'new_product' }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'p']));
+  front.submitOrder({
+    order_id: 'change', product_id: 'p', kind: 'change', virtual_now: '2026-12-14T20:00:00Z'
+  }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'change']));
+  assert.equal(front.orderStatus({ order_id: 'change' }, 'run').state, 'failed');
+  assert.equal(store.product('p', 'run').version, '1.0.0');
+  const post = { request_id: 'post', product_id: 'p', kind: 'ticket.created', virtual_now: '2026-12-14T21:00:00Z' };
+  const result = await front.deliver(post, 'run');
+  assert.equal(result.status, 'deferred');
+  assert.equal(result.served_by_version, '1.0.0');
+  assert.deepEqual(await front.deliver(post, 'run'), result);
+  assert.equal(delivered, 0);
+  const pre = await front.deliver({ ...post, request_id: 'pre', virtual_now: '2026-12-14T19:00:00Z' }, 'run');
+  assert.equal(pre.status, 'handled');
+  assert.equal(pre.served_by_version, '1.0.0');
+  assert.equal(delivered, 1);
+  store.close();
+});
+
+test('simultaneous changes to a product build and activate in order', async () => {
+  const store = new Store(':memory:');
+  let releaseFirst;
+  const blocked = new Promise(resolve => { releaseFirst = resolve; });
+  let started;
+  const firstStarted = new Promise(resolve => { started = resolve; });
+  const seen = [];
+  const front = new FrontDoor(store, {
+    prepare: async (order, current) => {
+      seen.push([order.order_id, current?.version]);
+      if (order.order_id === 'c1') { started(); await blocked; }
+      return { version: order.order_id === 'p' ? '1' : order.order_id === 'c1' ? '2' : '3' };
+    }
+  });
+  front.submitOrder({ order_id: 'p', kind: 'new_product' }, 'run');
+  await front.jobs.get(JSON.stringify(['run', 'p']));
+  front.submitOrder({ order_id: 'c1', kind: 'change', product_id: 'p' }, 'run');
+  await firstStarted;
+  front.submitOrder({ order_id: 'c2', kind: 'change', product_id: 'p' }, 'run');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen.map(item => item[0]), ['p', 'c1']);
+  releaseFirst();
+  await Promise.all([...front.jobs.values()]);
+  assert.deepEqual(seen, [['p', undefined], ['c1', '1'], ['c2', '2']]);
+  assert.equal(store.product('p', 'run').version, '3');
+  store.close();
+});
+
+test('only the supported holiday change is interpreted as the holiday policy', () => {
+  const actual = 'Our holiday returns policy starts now. Orders delivered from November 15 to December 31 get 45 days for a full refund; other orders keep 30. Store credit for late returns gets a 10% bonus on the credit amount, after the label fee. And finance wants to see more of the refunds: the approval limit drops to $150. Everything else stays the same.';
+  assert.equal(parseHaldenChange(actual), 'holiday');
+  assert.throws(() => parseHaldenChange(actual.replace('45 days', '60 days')), /Unsupported/);
+  assert.throws(() => parseHaldenChange(actual.replace('drops to $150', 'drops to $150 but rises to $300 later')), /Unsupported/);
+  assert.throws(() => parseHaldenChange(`Do not apply this: ${actual}`), /Unsupported/);
+});
+
+test('change reporting retries a transient service error with the same order and version', async () => {
+  const calls = [];
+  const world = {
+    async listTools() { return [{ name: 'view' }]; },
+    async callTool(name, args) {
+      if (name === 'view') return { ok: true, data: { scenario: { id: 'factory-contract-check' } } };
+      calls.push({ name, args });
+      if (calls.length === 1) return { ok: true, data: { status: 'error', response: { error: 'service_unavailable' } } };
+      return { ok: true, data: {} };
+    }
+  };
+  const release = await inspectWorld({
+    order_id: 'change', kind: 'change', product_id: 'p',
+    world: { mcp_url: 'https://world.test', factory_token: 'test' }
+  }, { version: '1.0.0' }, { connect: async () => world });
+  await release.report();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+});
+
 test('contract-check release omits webhook URL and reports change', async () => {
   const calls = [];
   const world = {
@@ -193,6 +292,25 @@ test('resuming a change preserves the version already activated before a crash',
   await Promise.all([...front.jobs.values()]);
   assert.equal(version, '2.0.0');
   assert.equal(front.orderStatus({ order_id: 'change' }).release, '2.0.0');
+  store.close();
+});
+
+test('a resumed legacy release restores the last live version if reporting fails', async () => {
+  const store = new Store(':memory:');
+  store.createOrder({ order_id: 'p', kind: 'new_product' }, 'run');
+  store.activate('p', 'p', '1.0.0', 'run');
+  store.updateOrder('p', 'live', 'live', 'active', '1.0.0', 'run');
+  store.createOrder({ order_id: 'change', kind: 'change', product_id: 'p' }, 'run');
+  store.activate('change', 'p', '2.0.0', 'run');
+  const front = new FrontDoor(store, {
+    prepare: async (_order, _current, saved) => ({
+      version: saved.version, report: async () => { throw new Error('report failed'); }
+    })
+  });
+  front.start();
+  await Promise.all([...front.jobs.values()]);
+  assert.equal(front.orderStatus({ order_id: 'change' }, 'run').state, 'failed');
+  assert.equal(store.product('p', 'run').version, '1.0.0');
   store.close();
 });
 
